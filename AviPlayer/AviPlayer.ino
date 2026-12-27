@@ -631,7 +631,7 @@ static bool decode(const Frame &f, int target, Shot &s) {
 
 static bool readerActive = false;
 
-static void startPipeline(MediaClock &clock) {
+static void startPipeline(struct MediaClock &clock) {
   xQueueReset(freeQ);
   xQueueReset(readyQ);
   for (int i = 0; i < JPEG_SLOTS; i++) xQueueSend(freeQ, &i, 0);
