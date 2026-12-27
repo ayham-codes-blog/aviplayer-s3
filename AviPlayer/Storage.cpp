@@ -1,0 +1,84 @@
+#include "Storage.h"
+#include <SPI.h>
+#include <SD.h>
+#include <string.h>
+#include "usb/usb_host.h"
+#include "usb/msc_host.h"
+#include "usb/msc_host_vfs.h"
+// Only the SD pin numbers are needed here; keep them in one place.
+#include "PinsStorage.h"
+
+static SPIClass sdSPI(HSPI);
+static bool usbStarted = false;
+static volatile int usbAddr = -1;
+static volatile bool usbGone = false;
+static msc_host_device_handle_t mscDev = nullptr;
+static msc_host_vfs_handle_t mscVfs = nullptr;
+
+static bool mountSD() {
+  sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  const uint32_t speeds[] = {SD_SPI_HZ, 10000000};
+  for (uint32_t hz : speeds) {
+    if (SD.begin(SD_CS, sdSPI, hz, "/sd", 5)) return true;
+    SD.end();
+  }
+  sdSPI.end();
+  return false;
+}
+
+static void usbLibTask(void *) {
+  for (;;) {
+    uint32_t flags = 0;
+    usb_host_lib_handle_events(portMAX_DELAY, &flags);
+  }
+}
+
+static void mscEvent(const msc_host_event_t *event, void *) {
+  if (event->event == MSC_DEVICE_CONNECTED) usbAddr = event->device.address;
+  else if (event->event == MSC_DEVICE_DISCONNECTED) usbGone = true;
+}
+
+static bool startUsb() {
+  usb_host_config_t host = {};
+  host.intr_flags = ESP_INTR_FLAG_LEVEL1;
+  if (usb_host_install(&host) != ESP_OK) return false;
+  xTaskCreatePinnedToCore(usbLibTask, "usblib", 4096, nullptr, 6, nullptr, 0);
+
+  msc_host_driver_config_t drv = {};
+  drv.create_backround_task = true;   // (sic) spelled this way in the API
+  drv.task_priority = 5;
+  drv.stack_size = 4096;
+  drv.core_id = 0;
+  drv.callback = mscEvent;
+  return msc_host_install(&drv) == ESP_OK;
+}
+
+const char *storageMount(uint32_t usbWaitMs) {
+  if (mountSD()) return "/sd";
+
+  if (!usbStarted) {
+    usbStarted = startUsb();
+    if (!usbStarted) return nullptr;
+  }
+  uint32_t t0 = millis();
+  while (usbAddr < 0 && millis() - t0 < usbWaitMs) delay(50);
+  if (usbAddr < 0) return nullptr;
+
+  if (!mscDev && msc_host_install_device((uint8_t)usbAddr, &mscDev) != ESP_OK) {
+    mscDev = nullptr;
+    return nullptr;
+  }
+  if (!mscVfs) {
+    esp_vfs_fat_mount_config_t cfg = {};
+    cfg.format_if_mount_failed = false;   // never format the user's drive
+    cfg.max_files = 4;
+    cfg.allocation_unit_size = 16384;
+    if (msc_host_vfs_register(mscDev, "/usb", &cfg, &mscVfs) != ESP_OK) {
+      mscVfs = nullptr;
+      return nullptr;
+    }
+  }
+  return "/usb";
+}
+
+bool storageUsbRemoved() { return usbGone; }
