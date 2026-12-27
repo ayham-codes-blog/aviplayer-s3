@@ -1,7 +1,13 @@
 #pragma once
 #include <Arduino.h>
 
-// Mounts SD at /sd, or (if no card) a USB flash drive at /usb.
-// Returns the mount point, or nullptr if neither is available yet.
-const char *storageMount(uint32_t usbWaitMs);
-bool storageUsbRemoved();
+// SD at /sd and a USB flash drive at /usb, both mounted at the same time.
+// Nothing here ever formats a drive; callers must open files read-only.
+enum Drive { DRIVE_SD = 0, DRIVE_USB = 1 };
+
+void storageBegin(uint32_t usbWaitMs);
+bool storagePoll();              // USB hot-plug; call only with no file open.
+                                 // Returns true if a mount state changed.
+bool storageRetrySD();           // try again if the card did not mount
+bool storageMounted(Drive d);
+bool storageUsbRemoved();        // unplugged and not yet cleaned up by storagePoll()

@@ -10,7 +10,9 @@
 #include "PinsStorage.h"
 
 static SPIClass sdSPI(HSPI);
+static bool sdMounted = false;
 static bool usbStarted = false;
+static bool usbTried = false;      // one mount attempt per plug-in
 static volatile int usbAddr = -1;
 static volatile bool usbGone = false;
 static msc_host_device_handle_t mscDev = nullptr;
@@ -20,7 +22,7 @@ static bool mountSD() {
   sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   const uint32_t speeds[] = {SD_SPI_HZ, 10000000};
   for (uint32_t hz : speeds) {
-    if (SD.begin(SD_CS, sdSPI, hz, "/sd", 5)) return true;
+    if (SD.begin(SD_CS, sdSPI, hz, "/sd", 5, false /* never format */)) return true;
     SD.end();
   }
   sdSPI.end();
@@ -38,8 +40,10 @@ static void mscEvent(const msc_host_event_t *event, void *) {
   // The enum is declared inside the struct, so C++ needs the struct scope.
   if (event->event == msc_host_event_t::MSC_DEVICE_CONNECTED)
     usbAddr = event->device.address;
-  else if (event->event == msc_host_event_t::MSC_DEVICE_DISCONNECTED)
+  else if (event->event == msc_host_event_t::MSC_DEVICE_DISCONNECTED) {
+    usbAddr = -1;
     usbGone = true;
+  }
 }
 
 static bool startUsb() {
@@ -57,32 +61,59 @@ static bool startUsb() {
   return msc_host_install(&drv) == ESP_OK;
 }
 
-const char *storageMount(uint32_t usbWaitMs) {
-  if (mountSD()) return "/sd";
+static void unmountUsb() {
+  if (mscVfs) { msc_host_vfs_unregister(mscVfs); mscVfs = nullptr; }
+  if (mscDev) { msc_host_uninstall_device(mscDev); mscDev = nullptr; }
+}
 
-  if (!usbStarted) {
-    usbStarted = startUsb();
-    if (!usbStarted) return nullptr;
+static bool mountUsb(uint8_t addr) {
+  if (msc_host_install_device(addr, &mscDev) != ESP_OK) {
+    mscDev = nullptr;
+    return false;
   }
+  esp_vfs_fat_mount_config_t cfg = {};
+  cfg.format_if_mount_failed = false;   // never format the user's drive
+  cfg.max_files = 4;
+  cfg.allocation_unit_size = 16384;
+  if (msc_host_vfs_register(mscDev, "/usb", &cfg, &mscVfs) != ESP_OK) {
+    mscVfs = nullptr;
+    unmountUsb();
+    return false;
+  }
+  return true;
+}
+
+bool storagePoll() {
+  bool changed = false;
+  if (usbGone) {
+    usbGone = false;
+    changed = mscVfs != nullptr;
+    unmountUsb();
+    usbTried = false;
+  }
+  int addr = usbAddr;
+  if (addr >= 0 && !usbTried) {
+    usbTried = true;
+    if (mountUsb((uint8_t)addr)) changed = true;
+  }
+  return changed;
+}
+
+bool storageRetrySD() {
+  if (!sdMounted) sdMounted = mountSD();
+  return sdMounted;
+}
+
+void storageBegin(uint32_t usbWaitMs) {
+  sdMounted = mountSD();
+  // Always bring up USB as well, whether or not the card mounted.
+  usbStarted = startUsb();
+  if (!usbStarted) return;
   uint32_t t0 = millis();
   while (usbAddr < 0 && millis() - t0 < usbWaitMs) delay(50);
-  if (usbAddr < 0) return nullptr;
-
-  if (!mscDev && msc_host_install_device((uint8_t)usbAddr, &mscDev) != ESP_OK) {
-    mscDev = nullptr;
-    return nullptr;
-  }
-  if (!mscVfs) {
-    esp_vfs_fat_mount_config_t cfg = {};
-    cfg.format_if_mount_failed = false;   // never format the user's drive
-    cfg.max_files = 4;
-    cfg.allocation_unit_size = 16384;
-    if (msc_host_vfs_register(mscDev, "/usb", &cfg, &mscVfs) != ESP_OK) {
-      mscVfs = nullptr;
-      return nullptr;
-    }
-  }
-  return "/usb";
+  storagePoll();
 }
+
+bool storageMounted(Drive d) { return d == DRIVE_SD ? sdMounted : mscVfs != nullptr; }
 
 bool storageUsbRemoved() { return usbGone; }
