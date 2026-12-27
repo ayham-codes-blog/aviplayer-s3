@@ -49,8 +49,6 @@
 #define OV_BOT        24             // playback overlay: bottom strip height
 #define OV_H          24             // strip buffer height (>= both of the above)
 #define INFO_H        16             // image viewer info strip height
-#define LIM_LOOK      64             // limiter look-ahead, samples (~1.5 ms)
-#define LIM_CEIL      32000          // limiter ceiling, just under full scale
 #define RESUME_SLOTS  48
 #define ROWS          11
 #define ROW_H         18
@@ -78,7 +76,12 @@ static Arduino_DataBus *bus = new Arduino_ESP32SPIDMA(
 #if TFT_IS_ST7789
 static Arduino_GFX *gfx = new Arduino_ST7789(bus, TFT_RST, TFT_ROTATION, true /* IPS */);
 #else
-static Arduino_GFX *gfx = new Arduino_ILI9341(bus, TFT_RST, TFT_ROTATION, false /* IPS */);
+// The library's default register table loads no gamma curve and uses a low
+// panel drive voltage. "type2" is the widely used table with both set.
+static Arduino_GFX *gfx = new Arduino_ILI9341(
+    bus, TFT_RST, TFT_ROTATION, false /* IPS */, ILI9341_TFTWIDTH, ILI9341_TFTHEIGHT,
+    0, 0, 0, 0, ili9341_type2_init_operations, sizeof(ili9341_type2_init_operations));
+static bool oldPanelSetup = false;   // A/B switch on the viewer's test card
 #endif
 
 enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLAY_BAD };
@@ -109,43 +112,6 @@ struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
 struct Canvas { uint16_t *px; int x, y, w, h; };
 struct JpegSrc { int fd; size_t have, pos; uint32_t polled; bool cancel; };
-// Look-ahead peak limiter: turns the level down smoothly instead of bending
-// the waveform. One instance, owned by the audio task.
-struct Limiter {
-  int32_t line[LIM_LOOK];            // delayed samples
-  int pos, hold;
-  float env, gain, step;
-
-  void reset() {
-    memset(line, 0, sizeof(line));
-    pos = hold = 0;
-    env = step = 0;
-    gain = 1;
-  }
-  // rel: per-sample release coefficient. Output lags input by LIM_LOOK samples.
-  int16_t run(int32_t v, float rel) {
-    const float a = (float)(v < 0 ? -v : v);
-    if (a > env) { env = a; hold = LIM_LOOK + 1; }     // instant attack
-    else if (hold) hold--;
-    else env -= env * rel;                             // smooth release
-
-    const float want = env > LIM_CEIL ? LIM_CEIL / env : 1.0f;
-    if (want < gain) {               // ramp down before the peak comes out
-      const float s = (gain - want) / LIM_LOOK;
-      if (s > step) step = s;
-      gain -= step;
-      if (gain <= want) { gain = want; step = 0; }
-    } else {
-      gain = want;
-      step = 0;
-    }
-    int32_t out = (int32_t)(line[pos] * gain);
-    line[pos] = v;
-    pos = (pos + 1) % LIM_LOOK;
-    return (int16_t)(out > 32767 ? 32767 : out < -32767 ? -32767 : out);
-  }
-};
-
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
 static uint8_t *ioBuf, *audioStore;
@@ -170,6 +136,7 @@ static volatile int volumePct = VOL_DEFAULT;    // 0..200
 static volatile int speedPct = 100;        // 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
+static uint32_t hudRate = 0;               // file sample rate, 0 = no sound
 static PlayMode playMode = MODE_ONCE;
 
 // playback requests, set by the controller
@@ -333,6 +300,16 @@ static void clockText(char *out, size_t cap, uint32_t ms) {
     snprintf(out, cap, "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
 }
 
+// I2S clock for a file rate. The MAX98357A datasheet rules out 11.025, 12,
+// 22.05 and 24 kHz, so those are resampled to a rate it does support.
+static uint32_t pickOutRate(uint32_t r) {
+  switch (r) {
+    case 8000: case 16000: case 32000: case 44100: case 48000: return r;
+    case 12000: case 24000: return 48000;
+    default: return OUT_RATE;        // 11025, 22050 and anything unusual
+  }
+}
+
 static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
                    const char *src) {
   Hud h = {};
@@ -343,8 +320,14 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   char vol[10], a[12], b[12], r[12];
   volumeText(vol, sizeof(vol));
   snprintf(h.l1, sizeof(h.l1), "%-44.44s %-3s", name, src);
-  snprintf(h.l2, sizeof(h.l2), "%s  BL%3d%%  %-5s  %s", vol, brightShown(), speed,
-           modes[playMode]);
+  char rate[20] = "";
+  if (hudRate && pickOutRate(hudRate) != hudRate)
+    snprintf(rate, sizeof(rate), "%lu>%luHz", (unsigned long)hudRate,
+             (unsigned long)pickOutRate(hudRate));
+  else if (hudRate)
+    snprintf(rate, sizeof(rate), "%luHz", (unsigned long)hudRate);
+  snprintf(h.l2, sizeof(h.l2), "%s  BL%3d%%  %-5s  %-8s  %s", vol, brightShown(), speed,
+           modes[playMode], rate);
   if (durMs && posMs > durMs) posMs = durMs;
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
@@ -477,13 +460,6 @@ static bool audioOpen() {
          i2s_channel_enable(tx) == ESP_OK;
 }
 
-// Rates the amp can follow directly; anything else is resampled to 44.1 kHz.
-static uint32_t pickOutRate(uint32_t r) {
-  static const uint32_t ok[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
-  for (uint32_t o : ok) if (r == o) return o;
-  return OUT_RATE;
-}
-
 // Audio task only. The clock can only be reconfigured with the channel stopped,
 // so it is paused for a few ms and restarted; the task is the sole writer.
 static void audioSetRate(uint32_t hz) {
@@ -503,8 +479,6 @@ static void audioTask(void *) {
   size_t len = 0, pos = 0;
   int32_t s0 = 0, s1 = 0;
   uint32_t phase = 0x10000;          // 16.16 position between s0 and s1
-  static Limiter lim;
-  lim.reset();
 
   for (;;) {
     if (wantRate != curRate) audioSetRate(wantRate);
@@ -513,7 +487,6 @@ static void audioTask(void *) {
       len = pos = 0;
       s0 = s1 = 0;
       phase = 0x10000;
-      lim.reset();
       audioStarved = false;
       audioIdle = true;              // stream buffer is now free to reset
     } else if (!audioPaused) {
@@ -523,7 +496,6 @@ static void audioTask(void *) {
       const uint32_t step =
           (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / curRate);
       const int vol = muted ? 0 : volumePct;
-      const float release = 1.0f / (0.2f * curRate);   // about 200 ms
       bool dry = false;
       while (n < OUT_FRAMES && !dry) {
         while (phase >= 0x10000) {
@@ -543,16 +515,26 @@ static void audioTask(void *) {
         }
         if (dry) break;
         int32_t v = s0 + (((s1 - s0) * (int32_t)(phase >> 1)) >> 15);
-        v = v * vol / 100;
-        out[2 * n] = out[2 * n + 1] = lim.run(v, release);   // same in L and R
+        v = (v * vol) / 100;           // plain linear gain, clamp only
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        out[2 * n] = out[2 * n + 1] = (int16_t)v;       // same in L and R
         n++;
         phase += step;
       }
       audioStarved = dry;
     }
     if (n < OUT_FRAMES) memset(out + 2 * n, 0, (OUT_FRAMES - n) * 4);
-    size_t written = 0;
-    i2s_channel_write(tx, out, sizeof(out), &written, 50);   // 50 ms timeout
+    // Send the whole block: at 8 kHz one DMA buffer lasts 64 ms, and a short
+    // timeout silently threw away the samples that did not fit yet.
+    const uint8_t *src = (const uint8_t *)out;
+    for (size_t left = sizeof(out); left;) {
+      size_t written = 0;
+      esp_err_t e = i2s_channel_write(tx, src, left, &written, 200);
+      src += written;
+      left -= written;
+      if (e != ESP_OK && !written) break;
+    }
     if (!audioRun) silentWrites = silentWrites + 1;
   }
 }
@@ -584,7 +566,7 @@ static void audioSilence() {
 
 // Only after audioStop(), with no writer running. Set audioRun to start.
 static void audioPrepare(uint32_t rate, int channels) {
-  audioRate = rate;
+  audioRate = hudRate = rate;
   audioCh = channels;
   wantRate = pickOutRate(rate);      // audio task re-clocks I2S if needed
   xStreamBufferReset(audioSB);
@@ -703,6 +685,7 @@ static const char *sourceOf(const std::string &path) {
 }
 
 static void startRequests() {
+  hudRate = 0;                       // audioPrepare() sets it
   stopRequested = paused = false;
   audioPaused = false;
   skipDelta = 0;
@@ -1051,6 +1034,18 @@ static inline uint16_t pack565(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
+static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
+
+// 8-bit RGB to RGB565 with 4x4 ordered dithering. Plain truncation darkens the
+// picture slightly and tints smooth highlights green or magenta, because green
+// has one bit more than red and blue. 0 and 255 still map to 0x0000 / 0xFFFF.
+static inline uint16_t dither565(uint32_t r, uint32_t g, uint32_t b, int x, int y) {
+  static const uint8_t bayer[4][4] = {
+      {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const uint32_t t = bayer[y & 3][x & 3] * 16 + 8;
+  return (div255(r * 31 + t) << 11) | (div255(g * 63 + t) << 5) | div255(b * 31 + t);
+}
+
 // JPEG stills go through the ROM's TJpgDec: it reads the file in small pieces
 // (no 8 MB input buffer), saturates every colour channel, and can shrink by
 // 1/2, 1/4 or 1/8 while decoding.
@@ -1077,7 +1072,7 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
   const uint8_t *p = (const uint8_t *)bitmap;            // R, G, B bytes
   for (int y = r->top; y <= r->bottom; y++)
     for (int x = r->left; x <= r->right; x++, p += 3)
-      if (x < imgW && y < imgH) imgBuf[(size_t)y * imgW + x] = pack565(p[0], p[1], p[2]);
+      if (x < imgW && y < imgH) imgBuf[(size_t)y * imgW + x] = dither565(p[0], p[1], p[2], x, y);
   if (millis() - s->polled > 50) {                       // keep the pad alive
     s->polled = millis();
     if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) s->cancel = true;
@@ -1212,7 +1207,7 @@ static bool loadBmp(const std::string &path, const char **err) {
           uint32_t v = rd16(p);
           o[ox] = pack565(maskComp(v, rm, rs, rx), maskComp(v, gm, gs, gx), maskComp(v, bm, bs, bx));
         } else {
-          o[ox] = pack565(p[2], p[1], p[0]);                 // BGR(A)
+          o[ox] = dither565(p[2], p[1], p[0], ox, sy / f);    // BGR(A)
         }
       }
     }
@@ -1241,11 +1236,14 @@ static void clampView(ImgView &v) {
   v.cy = imgH <= 2 * hh ? imgH / 2.0f : fminf(fmaxf(v.cy, hh), imgH - hh);
 }
 
-static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
-  uint32_t r = (a >> 11) + (b >> 11) + (c >> 11) + (d >> 11);
-  uint32_t g = ((a >> 5) & 63) + ((b >> 5) & 63) + ((c >> 5) & 63) + ((d >> 5) & 63);
-  uint32_t bl = (a & 31) + (b & 31) + (c & 31) + (d & 31);
-  return ((r >> 2) << 11) | ((g >> 2) << 5) | (bl >> 2);
+// Source columns or rows [from, to) behind one screen pixel; from < 0 = outside.
+static void imgSpan(float start, float inv, int limit, int &from, int &to) {
+  const float mid = start + 0.5f * inv;
+  if (mid < 0 || mid >= limit) { from = to = -1; return; }
+  if (inv <= 1.0f) { from = (int)mid; to = from + 1; return; }   // magnifying
+  from = start > 0 ? (int)start : 0;
+  to = min((int)(start + inv), limit);
+  if (to <= from) to = from + 1;
 }
 
 // Renders the view into fb[0] (idle while no video plays) and shows it.
@@ -1253,30 +1251,29 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
   uint16_t *o = fb[0];
   const float S = imgFit() * v.zoom, inv = 1.0f / S;
   const float x0 = v.cx - 160.0f * inv, y0 = v.cy - 120.0f * inv;
-  const bool smooth = S < 0.75f;                   // 4-tap average when shrinking
-  const float q = 0.25f * inv;
-  const int mx = imgW - 1, my = imgH - 1;
-  for (int sy = 0; sy < 240; sy++) {
-    uint16_t *line = o + sy * 320;
-    const float fy = y0 + (sy + 0.5f) * inv;
-    if (fy < 0 || fy >= imgH) { memset(line, 0, 640); continue; }
-    const int iy = (int)fy;
-    int ya = 0, yb = 0;
-    if (smooth) {
-      ya = min(max((int)(fy - q), 0), my);
-      yb = min(max((int)(fy + q), 0), my);
-    }
-    for (int sx = 0; sx < 320; sx++) {
-      const float fx = x0 + (sx + 0.5f) * inv;
-      if (fx < 0 || fx >= imgW) { line[sx] = 0; continue; }
-      if (!smooth) {
-        line[sx] = imgBuf[(size_t)iy * imgW + (int)fx];
-      } else {
-        const int xa = min(max((int)(fx - q), 0), mx);
-        const int xb = min(max((int)(fx + q), 0), mx);
-        line[sx] = avg4(imgBuf[(size_t)ya * imgW + xa], imgBuf[(size_t)ya * imgW + xb],
-                        imgBuf[(size_t)yb * imgW + xa], imgBuf[(size_t)yb * imgW + xb]);
+  static int left[SCR_W], right[SCR_W];
+  for (int sx = 0; sx < SCR_W; sx++) imgSpan(x0 + sx * inv, inv, imgW, left[sx], right[sx]);
+  for (int sy = 0; sy < SCR_H; sy++) {
+    uint16_t *line = o + sy * SCR_W;
+    int top, bottom;
+    imgSpan(y0 + sy * inv, inv, imgH, top, bottom);
+    if (top < 0) { memset(line, 0, SCR_W * 2); continue; }
+    for (int sx = 0; sx < SCR_W; sx++) {
+      const int a = left[sx], b = right[sx];
+      if (a < 0) { line[sx] = 0; continue; }
+      const uint32_t n = (uint32_t)(b - a) * (bottom - top);
+      if (n == 1) { line[sx] = imgBuf[(size_t)top * imgW + a]; continue; }   // as is
+      uint32_t r = 0, g = 0, bl = 0;               // every covered pixel counts
+      for (int y = top; y < bottom; y++) {
+        const uint16_t *p = imgBuf + (size_t)y * imgW + a;
+        for (int x = a; x < b; x++, p++) {
+          r += *p >> 11;
+          g += (*p >> 5) & 63;
+          bl += *p & 31;
+        }
       }
+      line[sx] = dither565((r * 255 + n * 31 / 2) / (n * 31), (g * 255 + n * 63 / 2) / (n * 63),
+                           (bl * 255 + n * 31 / 2) / (n * 31), sx, sy);
     }
   }
   if (info) {                                      // composed before the blit
@@ -1293,6 +1290,50 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
   gfx->draw16bitRGBBitmap(0, 0, o, 320, 240);
 }
 
+// Hand-written RGB565 values sent the same way as video. If this looks wrong,
+// the cause is the panel or wiring, not a photo or a decoder.
+static void testCard() {
+  uint16_t *o = fb[0];
+  const Canvas c = {o, 0, 0, SCR_W, SCR_H};
+  cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
+  cvFill(c, 0, 0, 160, 60, C_WHITE);
+  cvFill(c, 160, 0, 160, 60, C_YELLOW);
+  for (int i = 0; i < 8; i++) {                    // highlight steps, neutral
+    const int v = 31 - i;
+    cvFill(c, i * 40, 62, 40, 40, (v << 11) | ((v * 2 + 1) << 5) | v);
+  }
+  for (int i = 0; i < 32; i++) {                   // full ramps
+    cvFill(c, i * 10, 106, 10, 24, (i << 11) | ((i * 63 / 31) << 5) | i);
+    cvFill(c, i * 10, 132, 10, 24, i << 11);
+    cvFill(c, i * 10, 158, 10, 24, (i * 63 / 31) << 5);
+    cvFill(c, i * 10, 184, 10, 24, i);
+  }
+#if TFT_IS_ST7789
+  cvText(c, 4, 214, "TRIANGLE: back to photo");
+#else
+  cvText(c, 4, 214, oldPanelSetup ? "Panel setup: OLD (library default)"
+                                  : "Panel setup: NEW (gamma table)");
+  cvText(c, 4, 226, "CROSS: old/new   TRIANGLE: back to photo");
+#endif
+  gfx->draw16bitRGBBitmap(0, 0, o, SCR_W, SCR_H);
+}
+
+static void switchPanelSetup() {
+#if !TFT_IS_ST7789
+  oldPanelSetup = !oldPanelSetup;
+  bus->sendCommand(ILI9341_SWRESET);    // start both tables from the same state
+  delay(ILI9341_RST_DELAY);
+  if (oldPanelSetup)
+    bus->batchOperation(ili9341_type1_init_operations, sizeof(ili9341_type1_init_operations));
+  else
+    bus->batchOperation(ili9341_type2_init_operations, sizeof(ili9341_type2_init_operations));
+  delay(ILI9341_SLPOUT_DELAY);
+  gfx->invertDisplay(false);
+  gfx->setRotation(TFT_ROTATION);
+  gfx->drawPixel(1, 1, C_BLACK);        // makes the library resend its window
+#endif
+}
+
 // PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring image.
 static PlayResult viewImage(const std::string &path, const char *name) {
   const char *err = "";
@@ -1304,7 +1345,7 @@ static PlayResult viewImage(const std::string &path, const char *name) {
     return PLAY_BAD;
   }
   ImgView v = {imgW / 2.0f, imgH / 2.0f, 1};
-  bool info = false, dirty = true;
+  bool info = false, dirty = true, card = false;
   uint32_t lastPan = 0;
   PlayResult result = PLAY_STOP;
 
@@ -1313,6 +1354,13 @@ static PlayResult viewImage(const std::string &path, const char *name) {
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
     if (k & PAD_R1) { result = PLAY_NEXT; break; }
     if (k & PAD_L1) { result = PLAY_PREV; break; }
+    if (k & PAD_TRIANGLE) { card = !card; dirty = true; }
+    if (card) {
+      if (k & PAD_CROSS) { switchPanelSetup(); dirty = true; }
+      if (dirty) { testCard(); dirty = false; }
+      delay(10);
+      continue;
+    }
     if (k & PAD_L3) { info = !info; dirty = true; }
     if ((k & (PAD_CROSS | PAD_R2)) && v.zoom < 4) { v.zoom++; dirty = true; }
     if ((k & PAD_L2) && v.zoom > 1) { v.zoom--; dirty = true; }
