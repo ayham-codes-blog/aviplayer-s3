@@ -11,6 +11,14 @@ enum : uint16_t {
   PAD_CIRCLE = 1 << 13, PAD_CROSS = 1 << 14, PAD_SQUARE = 1 << 15
 };
 
+// State of the most recent padRead(), for code that needs "held" rather than
+// "newly pressed" (smooth panning in the image viewer).
+//   padDpad : physical digital buttons only (the stick is NOT folded in)
+//   padSX/SY: left stick, -128..127 with 0 = centre (always 0 on a digital pad
+//             or when no controller answers)
+inline uint16_t padDpad = 0;
+inline int8_t padSX = 0, padSY = 0;
+
 inline void padBegin() {
   pinMode(PAD_DAT, INPUT_PULLUP);      // open drain on the controller side
   pinMode(PAD_CMD, OUTPUT);
@@ -56,8 +64,15 @@ inline uint16_t padRead() {
   }
   digitalWrite(PAD_ATT, HIGH);
   digitalWrite(PAD_CMD, HIGH);
-  if (ready != 0x5A || (id != 0x41 && !analog)) return 0;
+  if (ready != 0x5A || (id != 0x41 && !analog)) {
+    padDpad = 0;
+    padSX = padSY = 0;
+    return 0;
+  }
   uint16_t held = (uint16_t)~(lo | (hi << 8));
+  padDpad = held;
+  padSX = analog ? (int8_t)((int)lx - 128) : 0;
+  padSY = analog ? (int8_t)((int)ly - 128) : 0;
 
   // Only the axis pushed furthest counts, so seeking never nudges the volume.
   if (abs((int)lx - 128) >= abs((int)ly - 128)) {

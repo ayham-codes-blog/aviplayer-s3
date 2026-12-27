@@ -1,11 +1,15 @@
-// MJPEG + PCM AVI and WAV player for ESP32-S3-N16R8.
+// MJPEG + PCM AVI and WAV player + JPEG/BMP image viewer for ESP32-S3-N16R8.
 // Based on the idea of moononournation/aviPlayer.
 //
 // Core 0: reader task (video), audio task, display task
-// Core 1: loop() = browser, controller, JPEG decode + A/V sync, WAV reading
+// Core 1: loop() = browser, controller, JPEG decode + A/V sync, WAV reading,
+//         image viewer
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <math.h>
 #include <algorithm>
 #include <vector>
 #include <string>
@@ -33,16 +37,22 @@
 #define AUDIO_BUF_SZ  (64 * 1024)
 #define IO_BUF_SZ     (32 * 1024)
 #define WAV_CHUNK     4096
-#define OUT_RATE      44100          // I2S runs at this rate from boot onwards
+#define OUT_RATE      44100          // I2S boot rate; follows each file afterwards
 #define OUT_FRAMES    256
+#define DMA_FRAMES    3072           // 6 descriptors x 512 frames
 #define HUD_MS        2000
-#define BAR_H         12
-#define BOT_H         22
-#define RESUME_SLOTS  16
+#define OV_TOP        22             // playback overlay: top strip height
+#define OV_BOT        28             // playback overlay: bottom strip height
+#define INFO_H        16             // image viewer info strip height
+#define RESUME_SLOTS  48
 #define ROWS          11
 #define ROW_H         18
 #define LIST_Y        28
 #define MAX_ENTRIES   500
+#define VOL_MAX       200
+#define VOL_DEFAULT   120
+#define IMG_MAX_PIXELS (1600UL * 1200UL)       // 3.84 MB of RGB565
+#define IMG_FILE_MAX   (3UL * 1024 * 1024)     // largest JPEG file we load
 
 #define C_BLACK  0x0000
 #define C_WHITE  0xFFFF
@@ -50,6 +60,8 @@
 #define C_YELLOW 0xFFE0
 #define C_NAVY   0x0010
 #define C_GREEN  0x07E0
+#define C_DKGRN  0x0320
+#define C_CYAN   0x07FF
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPIDMA(
     TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED /* MISO */);
@@ -61,22 +73,29 @@ static Arduino_GFX *gfx = new Arduino_ILI9341(bus, TFT_RST, TFT_ROTATION, false 
 
 enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLAY_BAD };
 
-enum PlayMode { MODE_ALL, MODE_ONE, MODE_SHUFFLE };
+// ONCE: a finished file returns to the browser. REPEAT 1: it starts again.
+enum PlayMode { MODE_ONCE, MODE_REPEAT };
 
+enum FileKind { K_NONE, K_AV, K_IMG };
+
+// All struct/enum types live up here so Arduino's generated prototypes see them.
 struct Frame { int slot; uint32_t len; uint32_t index; };   // slot -1 = end
 struct Hud {
   bool on;
-  char top[54];
-  char bottom[40];
+  char l1[54];                       // top strip, line 1: name + source
+  char l2[54];                       // top strip, line 2: volume, brightness, ...
+  char t1[54];                       // bottom strip: elapsed, remaining, total
   uint16_t fill;                     // progress, 0..312
 };
 struct Shot {
-  int fb;                            // -1 = redraw the HUD only
+  int fb;                            // -1 = redraw the HUD text only
   int16_t x, y;
   uint16_t w, h;
   bool fresh;                        // screen was just cleared
   Hud hud;
 };
+struct Resume { std::string path; uint32_t ms; uint32_t durMs; };
+struct ImgView { float cx, cy; int zoom; };
 
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
@@ -91,21 +110,29 @@ static volatile bool abortFile;
 static volatile bool audioRun, audioPaused, audioStarved, audioIdle = true;
 static volatile uint32_t audioConsumed;    // input sample frames played
 static volatile uint32_t shotsSent, shotsDone;
+static volatile uint32_t silentWrites;     // zero buffers written while stopped
 static volatile uint32_t audioRate = 22050;
+static volatile uint32_t curRate = OUT_RATE;    // I2S clock right now
+static volatile uint32_t wantRate = OUT_RATE;   // I2S clock the next file needs
 static volatile int audioCh = 1;
-static volatile int volumePct = 100;       // 0..150
+static volatile int volumePct = VOL_DEFAULT;    // 0..200
 static volatile int speedPct = 100;        // 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
-static PlayMode playMode = MODE_ALL;
+static PlayMode playMode = MODE_ONCE;
 
 // playback requests, set by the controller
 static bool stopRequested, paused;
 static int skipDelta;
 static int32_t seekDeltaMs;
 static uint32_t hudUntil;
+static bool hudPersist = false;            // L3 toggles the overlay
 
 static i2s_chan_handle_t tx;
+
+static bool hudWanted() {
+  return hudPersist || (int32_t)(hudUntil - millis()) > 0;
+}
 
 // Media time. With sound it follows the samples actually played.
 struct MediaClock {
@@ -129,10 +156,23 @@ struct MediaClock {
     int64_t idle = t - at;
     // smooth between audio blocks; if the track runs dry, carry on after 300 ms
     int64_t ahead = idle < 6000 ? idle : idle < 300000 ? 6000 : idle - 294000;
-    int64_t us = played + (ahead - 70000) * speedPct / 100;   // minus DMA delay
+    int64_t dma = (int64_t)((uint64_t)DMA_FRAMES * 1000000ULL / curRate);
+    int64_t us = played + (ahead - dma) * speedPct / 100;     // minus DMA delay
     return us > base ? us : base;
   }
 };
+
+// ------------------------------------------------------------- file kinds
+static bool hasExt(const char *n, const char *ext) {
+  size_t len = strlen(n), el = strlen(ext);
+  return len > el && strcasecmp(n + len - el, ext) == 0;
+}
+
+static FileKind kindOf(const char *n) {
+  if (hasExt(n, ".avi") || hasExt(n, ".wav")) return K_AV;
+  if (hasExt(n, ".jpg") || hasExt(n, ".jpeg") || hasExt(n, ".bmp")) return K_IMG;
+  return K_NONE;
+}
 
 // ------------------------------------------------------------------- input
 static void backToMenu() {
@@ -146,7 +186,8 @@ static void backToMenu() {
 }
 
 // Newly pressed buttons. Also handles the boot-menu combo and the BOOT button
-// (short press = next file, hold 1.5 s = boot menu).
+// (short press = next file, hold 1.5 s = boot menu). Works everywhere:
+// browser, video, audio and image viewer all poll through here.
 static uint16_t pollInput() {
   static uint16_t prev = 0;
   static uint32_t lastRead = 0, downAt = 0;
@@ -201,19 +242,21 @@ static void adjustBrightness(uint16_t k) {
 
 static void playbackKeys(uint16_t k) {
   if (!k) return;
+  bool flash = false;                // brief overlay after a setting changed
   if (k & (PAD_CIRCLE | PAD_SQUARE)) stopRequested = true;
   if (k & PAD_R1) skipDelta = 1;
   if (k & PAD_L1) skipDelta = -1;
-  if (k & (PAD_CROSS | PAD_START)) { paused = !paused; audioPaused = paused; }
-  if (k & PAD_RIGHT) seekDeltaMs += 10000;
-  if (k & PAD_LEFT) seekDeltaMs -= 10000;
-  if (k & PAD_UP)   { muted = false; volumePct = min(150, volumePct + 10); }
-  if (k & PAD_DOWN) { muted = false; volumePct = max(0, volumePct - 10); }
-  if (k & PAD_SELECT) muted = !muted;
-  if (k & (PAD_R2 | PAD_L2)) adjustBrightness(k);
-  if (k & PAD_TRIANGLE) playMode = (PlayMode)((playMode + 1) % 3);
-  if (k & (PAD_R3 | PAD_L3)) speedPct = speedPct >= 150 ? 100 : speedPct + 25;
-  hudUntil = millis() + HUD_MS;
+  if (k & (PAD_CROSS | PAD_START)) { paused = !paused; audioPaused = paused; flash = true; }
+  if (k & PAD_RIGHT) { seekDeltaMs += 10000; flash = true; }
+  if (k & PAD_LEFT)  { seekDeltaMs -= 10000; flash = true; }
+  if (k & PAD_UP)   { muted = false; volumePct = min(VOL_MAX, volumePct + 10); flash = true; }
+  if (k & PAD_DOWN) { muted = false; volumePct = max(0, volumePct - 10); flash = true; }
+  if (k & PAD_SELECT) { muted = !muted; flash = true; }
+  if (k & (PAD_R2 | PAD_L2)) { adjustBrightness(k); flash = true; }
+  if (k & PAD_TRIANGLE) { playMode = playMode == MODE_ONCE ? MODE_REPEAT : MODE_ONCE; flash = true; }
+  if (k & PAD_R3) { speedPct = speedPct >= 150 ? 100 : speedPct + 25; flash = true; }
+  if (k & PAD_L3) { hudPersist = !hudPersist; hudUntil = millis(); }
+  if (flash && !hudPersist) hudUntil = millis() + HUD_MS;
 }
 
 // ------------------------------------------------------------------ screen
@@ -239,55 +282,70 @@ static void clockText(char *out, size_t cap, uint32_t ms) {
     snprintf(out, cap, "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
 }
 
-static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on) {
+static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
+                   const char *src) {
   Hud h = {};
   h.on = on;
   if (!on) return h;
-  static const char *const modes[] = {"ALL", "REPEAT 1", "SHUFFLE"};
+  static const char *const modes[] = {"ONCE", "REPEAT 1"};
   const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x" : "1.0x";
-  char vol[10], a[12], b[12];
+  char vol[10], a[12], b[12], r[12];
   volumeText(vol, sizeof(vol));
-  snprintf(h.top, sizeof(h.top), "%-20.20s %-5s %-8s %s BL%3d%%", name, speed,
-           modes[playMode], vol, brightShown());
+  snprintf(h.l1, sizeof(h.l1), "%-44.44s %-3s", name, src);
+  snprintf(h.l2, sizeof(h.l2), "%s  BL%3d%%  %-5s  %s", vol, brightShown(), speed,
+           modes[playMode]);
   if (durMs && posMs > durMs) posMs = durMs;
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
-  snprintf(h.bottom, sizeof(h.bottom), "%s %s / %s", paused ? "||" : "> ", a, b);
+  clockText(r, sizeof(r), durMs > posMs ? durMs - posMs : 0);
+  snprintf(h.t1, sizeof(h.t1), "%s %s  -%s  / %s", paused ? "||" : "> ", a, r, b);
   h.fill = durMs ? (uint16_t)((uint64_t)posMs * 312 / durMs) : 0;
   return h;
 }
 
 static bool sameHud(const Hud &a, const Hud &b) {
-  return a.on == b.on && a.fill == b.fill && !strcmp(a.top, b.top) &&
-         !strcmp(a.bottom, b.bottom);
+  return a.on == b.on && a.fill == b.fill && !strcmp(a.l1, b.l1) &&
+         !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
-// Display task only. Repaints just the bar whose content changed.
-static void drawHud(const Hud &h, const Hud &old) {
+// Display task only. Text goes on dark cells; the video was stippled already.
+// old == nullptr: repaint everything (a fresh video frame just covered it).
+static void hudDraw(const Hud &h, const Hud *old) {
+  const bool all = !old || !old->on;
   gfx->setTextSize(1);
-  if (!old.on || strcmp(h.top, old.top)) {
-    gfx->fillRect(0, 0, 320, BAR_H, C_NAVY);
-    gfx->setTextColor(C_WHITE);
-    gfx->setCursor(2, 2);
-    gfx->print(h.top);
+  gfx->setTextColor(C_WHITE, C_BLACK);
+  if (all || strcmp(h.l1, old->l1)) { gfx->setCursor(4, 3);  gfx->printf("%-52.52s", h.l1); }
+  if (all || strcmp(h.l2, old->l2)) { gfx->setCursor(4, 12); gfx->printf("%-52.52s", h.l2); }
+  if (all || strcmp(h.t1, old->t1)) {
+    gfx->setCursor(4, 240 - OV_BOT + 3);
+    gfx->printf("%-52.52s", h.t1);
   }
-  if (!old.on) gfx->fillRect(0, 240 - BOT_H, 320, BOT_H, C_NAVY);
-  if (!old.on || h.fill != old.fill || strcmp(h.bottom, old.bottom)) {
-    gfx->setTextColor(C_WHITE, C_NAVY);
-    gfx->setCursor(4, 240 - BOT_H + 3);
-    gfx->printf("%-30.30s", h.bottom);
-    gfx->fillRect(4, 232, h.fill, 5, C_GREEN);
-    gfx->fillRect(4 + h.fill, 232, 312 - h.fill, 5, C_GRAY);
+  if (all || h.fill != old->fill) {
+    const int y = 240 - OV_BOT + 17;                  // thin 3 px progress bar
+    gfx->fillRect(4, y, h.fill, 3, C_GREEN);
+    gfx->fillRect(4 + h.fill, y, 312 - h.fill, 3, C_GRAY);
+  }
+}
+
+// 50% checkerboard: black out every second pixel of the screen rows [y0, y1)
+// that this frame covers. Done in the frame's own buffer, so no extra memory.
+static void stippleRows(uint16_t *px, const Shot &s, int y0, int y1) {
+  int a = max(y0, (int)s.y), b = min(y1, (int)s.y + (int)s.h);
+  for (int y = a; y < b; y++) {
+    uint16_t *p = px + (size_t)(y - s.y) * s.w;
+    for (int x = (y + s.x) & 1; x < (int)s.w; x += 2) p[x] = 0;
   }
 }
 
 // ------------------------------------------------------------------- audio
-// The channel is enabled once at boot and never disabled or deleted again.
-// The audio task always feeds it: resampled PCM, or zeros.
+// The channel is enabled once at boot and is never disabled while a file plays
+// or stops. The only exception: a file whose sample rate differs from the
+// current I2S clock re-clocks the channel once, inside the audio task, while
+// nothing is being played.
 static bool audioOpen() {
   i2s_chan_config_t ch = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   ch.dma_desc_num = 6;
-  ch.dma_frame_num = 512;            // 70 ms of buffering at 44.1 kHz
+  ch.dma_frame_num = 512;            // DMA_FRAMES in total
   ch.auto_clear = true;              // silence on underrun
   if (i2s_new_channel(&ch, &tx, nullptr) != ESP_OK) return false;
 
@@ -295,6 +353,7 @@ static bool audioOpen() {
   sc.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(OUT_RATE);
   sc.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                      I2S_SLOT_MODE_STEREO);
+  sc.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;     // L and R both carry the sample
   sc.gpio_cfg.mclk = I2S_GPIO_UNUSED;
   sc.gpio_cfg.bclk = (gpio_num_t)I2S_BCLK;
   sc.gpio_cfg.ws = (gpio_num_t)I2S_LRC;
@@ -302,6 +361,44 @@ static bool audioOpen() {
   sc.gpio_cfg.din = I2S_GPIO_UNUSED;
   return i2s_channel_init_std_mode(tx, &sc) == ESP_OK &&
          i2s_channel_enable(tx) == ESP_OK;
+}
+
+// Rates the amp can follow directly; anything else is resampled to 44.1 kHz.
+static uint32_t pickOutRate(uint32_t r) {
+  static const uint32_t ok[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+  for (uint32_t o : ok) if (r == o) return o;
+  return OUT_RATE;
+}
+
+// Audio task only. The clock can only be reconfigured with the channel stopped,
+// so it is paused for a few ms and restarted; the task is the sole writer.
+static void audioSetRate(uint32_t hz) {
+  if (hz == curRate) return;
+  i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(hz);
+  i2s_channel_disable(tx);
+  esp_err_t e = i2s_channel_reconfig_std_clock(tx, &clk);
+  i2s_channel_enable(tx);
+  if (e == ESP_OK) curRate = hz;
+  else wantRate = curRate;           // keep going at the old rate
+}
+
+// Smooth limiter instead of a hard int16 clamp. Linear up to 80% of full scale,
+// then a cubic knee (slope 1 at the knee, slope 0 at the top) that reaches full
+// scale at 140%: y = K + R * (1 - (1 - u/D)^3). Anything above is held at the top.
+static inline int16_t softLimit(int32_t v) {
+  const int32_t K = 26214;           // 0.8 * 32768
+  const int32_t R = 32767 - K;       // headroom left above the knee
+  const int32_t D = 3 * R;           // knee length, makes the slope exactly 1
+  int32_t a = v < 0 ? -v : v;
+  if (a > K) {
+    int32_t u = a - K;
+    if (u >= D) a = 32767;
+    else {
+      float t = 1.0f - (float)u / (float)D;
+      a = K + (int32_t)((float)R * (1.0f - t * t * t));
+    }
+  }
+  return (int16_t)(v < 0 ? -a : a);
 }
 
 // Linear-interpolation resampler: handles the file rate and playback speed.
@@ -313,6 +410,7 @@ static void audioTask(void *) {
   uint32_t phase = 0x10000;          // 16.16 position between s0 and s1
 
   for (;;) {
+    if (wantRate != curRate) audioSetRate(wantRate);
     int n = 0;
     if (!audioRun) {
       len = pos = 0;
@@ -325,7 +423,7 @@ static void audioTask(void *) {
       const int ch = audioCh;
       const size_t frameBytes = 2 * ch;
       const uint32_t step =
-          (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / OUT_RATE);
+          (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / curRate);
       const int vol = muted ? 0 : volumePct;
       bool dry = false;
       while (n < OUT_FRAMES && !dry) {
@@ -346,8 +444,8 @@ static void audioTask(void *) {
         }
         if (dry) break;
         int32_t v = s0 + (((s1 - s0) * (int32_t)(phase >> 1)) >> 15);
-        v = constrain(v * vol / 100, -32768, 32767);
-        out[2 * n] = out[2 * n + 1] = (int16_t)v;
+        v = v * vol / 100;
+        out[2 * n] = out[2 * n + 1] = softLimit(v);     // same sample in L and R
         n++;
         phase += step;
       }
@@ -356,6 +454,7 @@ static void audioTask(void *) {
     if (n < OUT_FRAMES) memset(out + 2 * n, 0, (OUT_FRAMES - n) * 4);
     size_t written = 0;
     i2s_channel_write(tx, out, sizeof(out), &written, 50);   // 50 ms timeout
+    if (!audioRun) silentWrites = silentWrites + 1;
   }
 }
 
@@ -377,10 +476,18 @@ static void audioStop() {
   }
 }
 
+// After audioStop(): wait until the audio task has pushed a few buffers of
+// zeros into I2S, so the amp is fed silence before the file is closed.
+static void audioSilence() {
+  uint32_t s = silentWrites, t = millis();
+  while (silentWrites - s < 3 && millis() - t < 300) delay(2);
+}
+
 // Only after audioStop(), with no writer running. Set audioRun to start.
 static void audioPrepare(uint32_t rate, int channels) {
   audioRate = rate;
   audioCh = channels;
+  wantRate = pickOutRate(rate);      // audio task re-clocks I2S if needed
   xStreamBufferReset(audioSB);
   audioConsumed = 0;
 }
@@ -392,25 +499,23 @@ static void displayTask(void *) {
   for (;;) {
     xQueueReceive(showQ, &s, portMAX_DELAY);
     if (s.fresh) drawn.on = false;
-    int top = 0, bottom = 240;       // screen rows the video may use
-    if (s.hud.on) {
-      drawHud(s.hud, drawn);
-      top = BAR_H;
-      bottom = 240 - BOT_H;
-    } else if (drawn.on && s.fb >= 0 && (s.x > 0 || s.y > 0)) {
-      gfx->fillRect(0, 0, 320, BAR_H, C_BLACK);             // letterboxed
-      gfx->fillRect(0, 240 - BOT_H, 320, BOT_H, C_BLACK);
+    if (s.fb >= 0) {
+      uint16_t *px = fb[s.fb];
+      if (s.hud.on) {
+        stippleRows(px, s, 0, OV_TOP);
+        stippleRows(px, s, 240 - OV_BOT, 240);
+      } else if (drawn.on && (s.x > 0 || s.y > 0)) {
+        gfx->fillRect(0, 0, 320, OV_TOP, C_BLACK);               // letterboxed
+        gfx->fillRect(0, 240 - OV_BOT, 320, OV_BOT, C_BLACK);
+      }
+      // RGB565 little-endian, row stride = decoded width * 2
+      gfx->draw16bitRGBBitmap(s.x, s.y, px, s.w, s.h);
+      xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
+      if (s.hud.on) hudDraw(s.hud, nullptr);
+    } else if (s.hud.on) {
+      hudDraw(s.hud, &drawn);
     }
     drawn = s.hud;
-    if (s.fb >= 0) {
-      int skip = s.y < top ? top - s.y : 0;
-      int rows = min((int)s.h, bottom - s.y) - skip;
-      // RGB565 little-endian, row stride = decoded width * 2
-      if (rows > 0)
-        gfx->draw16bitRGBBitmap(s.x, s.y + skip, fb[s.fb] + (size_t)skip * s.w,
-                                s.w, rows);
-      xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
-    }
     shotsDone = shotsDone + 1;
   }
 }
@@ -461,25 +566,34 @@ static void readerTask(void *) {
 
 // ------------------------------------------------------------------ resume
 // RAM only: forgotten on reboot, nothing is ever written to flash or FAT32.
-struct Resume { std::string path; uint32_t ms; };
+// Also feeds the "-MM:SS left" badges in the browser.
 static std::vector<Resume> resumes;
 
-static uint32_t resumeGet(const std::string &path) {
+static const Resume *resumeFind(const std::string &path) {
   for (const auto &r : resumes)
-    if (r.path == path) return r.ms;
-  return 0;
+    if (r.path == path) return &r;
+  return nullptr;
+}
+
+static uint32_t resumeGet(const std::string &path) {
+  const Resume *r = resumeFind(path);
+  return r ? r->ms : 0;
 }
 
 static void resumePut(const std::string &path, uint32_t ms, uint32_t durMs) {
   for (size_t i = 0; i < resumes.size(); i++)
     if (resumes[i].path == path) { resumes.erase(resumes.begin() + i); break; }
-  if (!ms || (durMs && ms + 5000 >= durMs)) return;
-  resumes.push_back({path, ms});
+  if (!ms || (durMs && ms + 5000 >= durMs)) return;     // finished: forget it
+  resumes.push_back({path, ms, durMs});
   if (resumes.size() > RESUME_SLOTS) resumes.erase(resumes.begin());
 }
 
 static bool usbLost(const std::string &path) {
   return path.rfind("/usb", 0) == 0 && storageUsbRemoved();
+}
+
+static const char *sourceOf(const std::string &path) {
+  return path.rfind("/sd", 0) == 0 ? "SD" : "USB";
 }
 
 static void startRequests() {
@@ -573,6 +687,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     return PLAY_BAD;
   }
   const uint32_t durMs = (uint32_t)((uint64_t)avi.totalFrames * avi.usPerFrame / 1000);
+  const char *src = sourceOf(path);
   startRequests();
   gfx->fillScreen(C_BLACK);
 
@@ -585,7 +700,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   MediaClock clock;
   startPipeline(clock);
 
-  bool fresh = true, needFrame = true, finished = false;
+  bool fresh = true, needFrame = true, finished = false, reseek = false;
   Hud lastHud = {};
 
   while (!stopRequested && !skipDelta) {
@@ -593,9 +708,15 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     if (usbLost(path)) stopRequested = true;
     if (stopRequested || skipDelta) break;
 
-    if (seekDeltaMs) {
+    const bool wantHud = hudWanted();
+    // Paused and the overlay appeared or vanished: the stippled pixels are
+    // already on screen, so decode the current frame again to repaint it.
+    if (paused && !needFrame && wantHud != lastHud.on) reseek = true;
+
+    if (seekDeltaMs || reseek) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
       seekDeltaMs = 0;
+      reseek = false;
       if (durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
       if (target < 0) target = 0;
       stopPipeline();
@@ -606,14 +727,13 @@ static PlayResult playAvi(const std::string &path, const char *name) {
       posMs = (uint32_t)((uint64_t)frame * avi.usPerFrame / 1000);
       startPipeline(clock);
       needFrame = true;
-      hudUntil = millis() + HUD_MS;
       continue;
     }
 
-    Hud hud = makeHud(name, posMs, durMs, paused || (int32_t)(hudUntil - millis()) > 0);
+    Hud hud = makeHud(name, posMs, durMs, wantHud, src);
     if (paused && !needFrame) {
       clock.now();
-      if (!sameHud(hud, lastHud) && hud.on) {
+      if (hud.on && !sameHud(hud, lastHud)) {
         Shot s = {};
         s.fb = -1;
         s.hud = hud;
@@ -647,10 +767,10 @@ static PlayResult playAvi(const std::string &path, const char *name) {
            millis() - waitStart < 500 + avi.usPerFrame / 1000)
       vTaskDelay(1);
     posMs = (uint32_t)(due / 1000);
-    s.hud = hud;
+    s.hud = makeHud(name, posMs, durMs, wantHud, src);
     s.fresh = fresh;
     fresh = needFrame = false;
-    lastHud = hud;
+    lastHud = s.hud;
     show(s);
   }
 
@@ -661,9 +781,10 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   }
   stopPipeline();
   displayWaitIdle();
+  audioSilence();                      // zeros into I2S before the file goes away
   avi.close();                         // the only close, after decoding ended
   PlayResult result = requested(finished);
-  resumePut(path, result == PLAY_DONE ? 0 : posMs, durMs);
+  resumePut(path, result == PLAY_DONE ? 0 : posMs, durMs);   // DONE clears it
   return result;
 }
 
@@ -694,6 +815,7 @@ static PlayResult playWav(const std::string &path, const char *name) {
   const uint32_t frameBytes = info.channels * 2;
   const uint32_t bytesPerSec = info.rate * frameBytes;
   const uint32_t durMs = (uint32_t)((uint64_t)info.dataBytes * 1000 / bytesPerSec);
+  const char *src = sourceOf(path);
   startRequests();
 
   gfx->fillScreen(C_BLACK);
@@ -741,7 +863,7 @@ static PlayResult playWav(const std::string &path, const char *name) {
       continue;
     }
 
-    Hud hud = makeHud(name, posMs, durMs, true);     // always visible for audio
+    Hud hud = makeHud(name, posMs, durMs, true, src);   // always visible for audio
     if (!sameHud(hud, lastHud)) {
       Shot s = {};
       s.fb = -1;
@@ -771,9 +893,280 @@ static PlayResult playWav(const std::string &path, const char *name) {
   }
   audioStop();
   displayWaitIdle();
+  audioSilence();
   ::close(fd);
   PlayResult result = requested(finished);
   resumePut(path, result == PLAY_DONE ? 0 : posMs, durMs);
+  return result;
+}
+
+// ------------------------------------------------------------ image viewer
+static uint16_t *imgBuf = nullptr;     // decoded RGB565, OPI PSRAM
+static int imgW = 0, imgH = 0;
+
+static void imgFree() {
+  heap_caps_free(imgBuf);              // NULL is fine
+  imgBuf = nullptr;
+}
+
+static uint16_t rd16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t rd32(const uint8_t *p) {
+  return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Reads through the DMA-capable ioBuf, so PSRAM targets work on SD and USB.
+static bool readFull(int fd, uint8_t *dst, size_t n) {
+  while (n) {
+    size_t c = n < IO_BUF_SZ ? n : IO_BUF_SZ;
+    ssize_t r = ::read(fd, ioBuf, c);
+    if (r <= 0) return false;
+    memcpy(dst, ioBuf, r);
+    dst += r;
+    n -= r;
+  }
+  return true;
+}
+
+static bool imgAlloc(size_t bytes) {
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < bytes + 65536) return false;
+  imgBuf = (uint16_t *)heap_caps_aligned_alloc(16, (bytes + 15) & ~(size_t)15, MALLOC_CAP_SPIRAM);
+  return imgBuf != nullptr;
+}
+
+static bool loadJpeg(const std::string &path, const char **err) {
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) { *err = "Cannot open file"; return false; }
+  off_t sz = lseek(fd, 0, SEEK_END);
+  lseek(fd, 0, SEEK_SET);
+  if (sz <= 0 || (uint32_t)sz > IMG_FILE_MAX) {
+    ::close(fd);
+    *err = "JPEG over 3 MB";
+    return false;
+  }
+  uint8_t *in = (uint8_t *)heap_caps_aligned_alloc(16, ((size_t)sz + 15) & ~(size_t)15,
+                                                   MALLOC_CAP_SPIRAM);
+  bool ok = false;
+  if (!in) *err = "Out of PSRAM";
+  else if (!readFull(fd, in, sz)) *err = "Read error";
+  else {
+    jpeg_dec_io_t io = {};
+    jpeg_dec_header_info_t info = {};
+    io.inbuf = in;
+    io.inbuf_len = sz;
+    int need = 0;
+    if (jpeg_dec_parse_header(jpeg, &io, &info) != JPEG_ERR_OK) *err = "Not a baseline JPEG";
+    else if ((uint32_t)info.width * info.height > IMG_MAX_PIXELS) *err = "Too big (max 1600x1200)";
+    else if (jpeg_dec_get_outbuf_len(jpeg, &need) != JPEG_ERR_OK) *err = "JPEG header error";
+    else if (!imgAlloc(max((size_t)need, (size_t)info.width * info.height * 2))) *err = "Out of PSRAM";
+    else {
+      io.outbuf = (uint8_t *)imgBuf;
+      if (jpeg_dec_process(jpeg, &io) != JPEG_ERR_OK) *err = "JPEG decode failed";
+      else { imgW = info.width; imgH = info.height; ok = true; }
+    }
+  }
+  heap_caps_free(in);
+  ::close(fd);
+  if (!ok) imgFree();
+  return ok;
+}
+
+static void maskInfo(uint32_t m, int &sh, uint32_t &mx) {
+  sh = 0;
+  mx = 0;
+  if (!m) return;
+  while (!((m >> sh) & 1)) sh++;
+  mx = m >> sh;
+}
+
+static inline uint8_t maskComp(uint32_t v, uint32_t m, int sh, uint32_t mx) {
+  return mx ? (uint8_t)((((v & m) >> sh) * 255 + mx / 2) / mx) : 0;
+}
+
+static inline uint16_t pack565(uint8_t r, uint8_t g, uint8_t b) {
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+
+// Uncompressed 24-bit, 32-bit and 16-bit (555 or 565 bit-fields) BMP. Huge
+// images are decimated by an integer factor so the result fits IMG_MAX_PIXELS.
+static bool loadBmp(const std::string &path, const char **err) {
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) { *err = "Cannot open file"; return false; }
+  uint8_t h[66];
+  uint8_t *row = nullptr;
+  bool ok = false;
+  do {
+    if (!readFull(fd, h, sizeof(h)) || h[0] != 'B' || h[1] != 'M') { *err = "Not a BMP"; break; }
+    const uint32_t dataOff = rd32(h + 10), dib = rd32(h + 14);
+    const int32_t w = (int32_t)rd32(h + 18), hh = (int32_t)rd32(h + 22);
+    const uint16_t bpp = rd16(h + 28);
+    const uint32_t comp = rd32(h + 30);
+    const bool topDown = hh < 0;
+    const uint32_t ah = topDown ? (uint32_t)(-hh) : (uint32_t)hh;
+    if (dib < 40 || w <= 0 || w > 16384 || ah == 0 || ah > 16384) { *err = "Unsupported BMP"; break; }
+    if (!(bpp == 24 || bpp == 32 || bpp == 16) ||
+        !(comp == 0 || (comp == 3 && bpp == 16))) { *err = "Need 16/24-bit BMP"; break; }
+
+    uint32_t rm = 0x7C00, gm = 0x03E0, bm = 0x001F;       // 16-bit default: 555
+    if (comp == 3) { rm = rd32(h + 54); gm = rd32(h + 58); bm = rd32(h + 62); }
+    int rs, gs, bs;
+    uint32_t rx, gx, bx;
+    maskInfo(rm, rs, rx); maskInfo(gm, gs, gx); maskInfo(bm, bs, bx);
+
+    uint32_t f = 1;
+    while ((uint64_t)(w / f) * (ah / f) > IMG_MAX_PIXELS) f++;
+    const uint32_t ow = w / f, oh = ah / f;
+    if (!ow || !oh) { *err = "Unsupported BMP"; break; }
+    const uint32_t stride = (((uint32_t)w * bpp + 31) / 32) * 4;
+    if (!imgAlloc((size_t)ow * oh * 2)) { *err = "Out of PSRAM"; break; }
+    row = (uint8_t *)heap_caps_malloc(stride, MALLOC_CAP_SPIRAM);
+    if (!row) { *err = "Out of PSRAM"; break; }
+    if (lseek(fd, dataOff, SEEK_SET) < 0) { *err = "Bad BMP"; break; }
+
+    bool good = true;
+    for (uint32_t fr = 0; fr < ah && good; fr++) {           // file order, forward only
+      const uint32_t sy = topDown ? fr : ah - 1 - fr;        // picture row
+      if (sy % f != 0 || sy / f >= oh) {
+        good = lseek(fd, stride, SEEK_CUR) >= 0;
+        continue;
+      }
+      if (!readFull(fd, row, stride)) { good = false; break; }
+      uint16_t *o = imgBuf + (size_t)(sy / f) * ow;
+      for (uint32_t ox = 0; ox < ow; ox++) {
+        const uint8_t *p = row + (size_t)ox * f * (bpp / 8);
+        if (bpp == 16) {
+          uint32_t v = rd16(p);
+          o[ox] = pack565(maskComp(v, rm, rs, rx), maskComp(v, gm, gs, gx), maskComp(v, bm, bs, bx));
+        } else {
+          o[ox] = pack565(p[2], p[1], p[0]);                 // BGR(A)
+        }
+      }
+    }
+    if (!good) { *err = "Truncated BMP"; break; }
+    imgW = ow;
+    imgH = oh;
+    ok = true;
+  } while (false);
+  heap_caps_free(row);
+  ::close(fd);
+  if (!ok) imgFree();
+  return ok;
+}
+
+static float imgFit() {
+  return fminf(320.0f / imgW, 240.0f / imgH);
+}
+
+// Keep the view inside the image; a side that fits the screen is centred.
+static void clampView(ImgView &v) {
+  const float S = imgFit() * v.zoom;
+  const float hw = 160.0f / S, hh = 120.0f / S;
+  v.cx = imgW <= 2 * hw ? imgW / 2.0f : fminf(fmaxf(v.cx, hw), imgW - hw);
+  v.cy = imgH <= 2 * hh ? imgH / 2.0f : fminf(fmaxf(v.cy, hh), imgH - hh);
+}
+
+static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+  uint32_t r = (a >> 11) + (b >> 11) + (c >> 11) + (d >> 11);
+  uint32_t g = ((a >> 5) & 63) + ((b >> 5) & 63) + ((c >> 5) & 63) + ((d >> 5) & 63);
+  uint32_t bl = (a & 31) + (b & 31) + (c & 31) + (d & 31);
+  return ((r >> 2) << 11) | ((g >> 2) << 5) | (bl >> 2);
+}
+
+// Renders the view into fb[0] (idle while no video plays) and shows it.
+static void imgRender(const ImgView &v, bool info, const char *name) {
+  uint16_t *o = fb[0];
+  const float S = imgFit() * v.zoom, inv = 1.0f / S;
+  const float x0 = v.cx - 160.0f * inv, y0 = v.cy - 120.0f * inv;
+  const bool smooth = S < 0.75f;                   // 4-tap average when shrinking
+  const float q = 0.25f * inv;
+  const int mx = imgW - 1, my = imgH - 1;
+  for (int sy = 0; sy < 240; sy++) {
+    uint16_t *line = o + sy * 320;
+    const float fy = y0 + (sy + 0.5f) * inv;
+    if (fy < 0 || fy >= imgH) { memset(line, 0, 640); continue; }
+    const int iy = (int)fy;
+    int ya = 0, yb = 0;
+    if (smooth) {
+      ya = min(max((int)(fy - q), 0), my);
+      yb = min(max((int)(fy + q), 0), my);
+    }
+    for (int sx = 0; sx < 320; sx++) {
+      const float fx = x0 + (sx + 0.5f) * inv;
+      if (fx < 0 || fx >= imgW) { line[sx] = 0; continue; }
+      if (!smooth) {
+        line[sx] = imgBuf[(size_t)iy * imgW + (int)fx];
+      } else {
+        const int xa = min(max((int)(fx - q), 0), mx);
+        const int xb = min(max((int)(fx + q), 0), mx);
+        line[sx] = avg4(imgBuf[(size_t)ya * imgW + xa], imgBuf[(size_t)ya * imgW + xb],
+                        imgBuf[(size_t)yb * imgW + xa], imgBuf[(size_t)yb * imgW + xb]);
+      }
+    }
+  }
+  if (info) {                                      // stipple the bottom strip
+    for (int y = 240 - INFO_H; y < 240; y++)
+      for (int x = y & 1; x < 320; x += 2) o[y * 320 + x] = 0;
+  }
+  gfx->draw16bitRGBBitmap(0, 0, o, 320, 240);
+  if (info) {
+    char line[54];
+    snprintf(line, sizeof(line), "%-22.22s %4dx%-4d  %dx", name, imgW, imgH, v.zoom);
+    gfx->setTextSize(1);
+    gfx->setTextColor(C_WHITE, C_BLACK);
+    gfx->setCursor(4, 240 - INFO_H + 4);
+    gfx->printf("%-52.52s", line);
+  }
+}
+
+// PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring image.
+static PlayResult viewImage(const std::string &path, const char *name) {
+  const char *err = "";
+  message("Loading image...");
+  bool ok = hasExt(name, ".bmp") ? loadBmp(path, &err) : loadJpeg(path, &err);
+  if (!ok) {
+    message("Cannot show image", err);
+    return PLAY_BAD;
+  }
+  ImgView v = {imgW / 2.0f, imgH / 2.0f, 1};
+  bool info = false, dirty = true;
+  uint32_t lastPan = 0;
+  PlayResult result = PLAY_STOP;
+
+  for (;;) {
+    uint16_t k = pollInput();
+    if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
+    if (k & PAD_R1) { result = PLAY_NEXT; break; }
+    if (k & PAD_L1) { result = PLAY_PREV; break; }
+    if (k & PAD_L3) { info = !info; dirty = true; }
+    if ((k & (PAD_CROSS | PAD_R2)) && v.zoom < 4) { v.zoom++; dirty = true; }
+    if ((k & PAD_L2) && v.zoom > 1) { v.zoom--; dirty = true; }
+
+    if (v.zoom > 1 && millis() - lastPan >= 16) {
+      lastPan = millis();
+      float dx = 0, dy = 0;
+      if (padDpad & PAD_LEFT)  dx -= 1;
+      if (padDpad & PAD_RIGHT) dx += 1;
+      if (padDpad & PAD_UP)    dy -= 1;
+      if (padDpad & PAD_DOWN)  dy += 1;
+      if (abs((int)padSX) > 28) dx += padSX / 110.0f;
+      if (abs((int)padSY) > 28) dy += padSY / 110.0f;
+      if (dx != 0 || dy != 0) {
+        const ImgView before = v;
+        const float step = 14.0f / (imgFit() * v.zoom);    // 14 screen px per frame
+        v.cx += dx * step;
+        v.cy += dy * step;
+        clampView(v);
+        if (v.cx != before.cx || v.cy != before.cy) dirty = true;
+      }
+    }
+    if (dirty) {
+      clampView(v);
+      imgRender(v, info, name);
+      dirty = false;
+    } else {
+      delay(5);
+    }
+  }
+  imgFree();                           // PSRAM is released on every way out
   return result;
 }
 
@@ -785,11 +1178,7 @@ static std::string cwd;              // "" = virtual ROOT
 static std::vector<Entry> entries;
 static int sel = 0;
 
-static bool hasExt(const char *n, const char *ext) {
-  size_t len = strlen(n);
-  return len > 4 && strcasecmp(n + len - 4, ext) == 0;
-}
-static bool playable(const char *n) { return hasExt(n, ".avi") || hasExt(n, ".wav"); }
+static bool playable(const char *n) { return kindOf(n) != K_NONE; }
 
 static bool hasPlayable(const std::string &dir) {
   DIR *d = opendir(dir.c_str());
@@ -871,16 +1260,38 @@ static void drawRow(int i) {
     label += i == 0 ? "   " : "  ";
     label += storageMounted((Drive)i) ? "mounted" : "not mounted";
   }
-  if (label.size() > 26) label = label.substr(0, 25) + "~";
+
+  // Unfinished video/audio: how much is left, from the RAM resume table.
+  char badge[14] = "";
+  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_AV) {
+    const Resume *r = resumeFind(cwd + "/" + e.name);
+    if (r && r->durMs > r->ms) {
+      char t[12];
+      clockText(t, sizeof(t), r->durMs - r->ms);
+      snprintf(badge, sizeof(badge), "-%s", t);
+    }
+  }
+  const int badgeW = strlen(badge) * 6;                 // text size 1: 6 px/char
+  const size_t maxChars = badgeW ? (320 - 4 - badgeW - 8) / 12 : 26;
+  if (label.size() > maxChars) label = label.substr(0, maxChars - 1) + "~";
+
   int y = LIST_Y + row * ROW_H;
   uint16_t fg = e.type == E_DIR || e.type == E_UP ? C_YELLOW : C_WHITE;
+  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_IMG) fg = C_CYAN;
   uint16_t bg = C_BLACK;
-  if (i == sel) { bg = C_WHITE; fg = C_BLACK; }
+  uint16_t badgeFg = C_GREEN;
+  if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
   gfx->fillRect(0, y, 320, ROW_H, bg);
   gfx->setTextSize(2);
   gfx->setTextColor(fg);
   gfx->setCursor(4, y + 1);
   gfx->print(label.c_str());
+  if (badgeW) {
+    gfx->setTextSize(1);
+    gfx->setTextColor(badgeFg);
+    gfx->setCursor(316 - badgeW, y + 5);
+    gfx->print(badge);
+  }
 }
 
 static void drawBrowser() {
@@ -893,9 +1304,9 @@ static void drawBrowser() {
     if (!storageMounted(DRIVE_SD) && !storageMounted(DRIVE_USB))
       status = "No SD or USB drive found";
     else if (playableDir(DRIVE_SD).empty() && playableDir(DRIVE_USB).empty())
-      status = "No .avi/.wav in /videos or /";
+      status = "No media in /videos or /";
   } else if (entries.size() <= 1) {
-    status = "No folders, .avi or .wav here";
+    status = "No folders or media here";
   }
   if (status) {
     gfx->setTextSize(1);
@@ -928,8 +1339,8 @@ static void goUp() {
   drawBrowser();
 }
 
-// Next file row in direction dir, or -1.
-static int nextFile(int from, int dir, bool wrap) {
+// Next file row of the given kind in direction dir, or -1.
+static int nextFile(int from, int dir, bool wrap, FileKind kind) {
   int n = entries.size(), i = from;
   for (int steps = 0; steps < n; steps++) {
     i += dir;
@@ -937,48 +1348,46 @@ static int nextFile(int from, int dir, bool wrap) {
       if (!wrap) return -1;
       i = (i + n) % n;
     }
-    if (entries[i].type == E_FILE) return i;
+    if (entries[i].type == E_FILE && kindOf(entries[i].name.c_str()) == kind) return i;
   }
   return -1;
 }
 
-// A random other file in the folder.
-static int shuffleFile(int from) {
-  std::vector<int> others;
-  for (int i = 0; i < (int)entries.size(); i++)
-    if (entries[i].type == E_FILE && i != from) others.push_back(i);
-  return others.empty() ? from : others[esp_random() % others.size()];
-}
-
+// Plays/shows row, then follows R1/L1 to neighbours of the same kind. A video
+// that ends on its own goes back to the browser on the same row, unless
+// REPEAT 1 is on.
 static void playFrom(int row) {
-  int dir = 1, bad = 0, files = 0;
-  for (const auto &e : entries) files += e.type == E_FILE;
+  int dir = 1, bad = 0;
 
   while (row >= 0) {
     sel = row;
     if (cwd.rfind("/usb", 0) == 0 && storageUsbRemoved()) break;
     const std::string name = entries[row].name;
     const std::string path = cwd + "/" + name;
-    PlayResult r = hasExt(name.c_str(), ".wav") ? playWav(path, name.c_str())
+    const FileKind kind = kindOf(name.c_str());
+    int files = 0;
+    for (const auto &e : entries)
+      files += e.type == E_FILE && kindOf(e.name.c_str()) == kind;
+
+    PlayResult r = kind == K_IMG ? viewImage(path, name.c_str())
+                 : hasExt(name.c_str(), ".wav") ? playWav(path, name.c_str())
                                                 : playAvi(path, name.c_str());
     if (r == PLAY_BAD) {
       uint16_t k = waitMs(2500);
       if ((k & (PAD_CIRCLE | PAD_SQUARE)) || ++bad >= files) break;
       if (k & PAD_R1) dir = 1;
       if (k & PAD_L1) dir = -1;
-      row = nextFile(row, dir, true);
+      row = nextFile(row, dir, true, kind);
       continue;
     }
     bad = 0;
     if (r == PLAY_NEXT || r == PLAY_PREV) {
       dir = r == PLAY_NEXT ? 1 : -1;
-      row = nextFile(row, dir, true);
-    } else if (r == PLAY_DONE) {
-      dir = 1;
-      if (playMode == MODE_ALL) row = nextFile(row, dir, true);
-      else if (playMode == MODE_SHUFFLE) row = shuffleFile(row);
+      row = nextFile(row, dir, true, kind);
+    } else if (r == PLAY_DONE && playMode == MODE_REPEAT) {
+      // REPEAT 1: same row again
     } else {
-      break;
+      break;                         // stopped, or finished: back to the browser
     }
   }
   drawBrowser();
