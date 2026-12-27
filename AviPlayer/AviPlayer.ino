@@ -23,12 +23,14 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_jpeg_dec.h"
+#include "rom/tjpgd.h"              // streaming JPEG decoder in ROM (stills only)
 
 #include "PinsStorage.h"
 #include "AviStream.h"
 #include "WavFile.h"
 #include "Ps1Pad.h"
 #include "Storage.h"
+#include "Font6x12.h"
 
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
@@ -40,10 +42,15 @@
 #define OUT_RATE      44100          // I2S boot rate; follows each file afterwards
 #define OUT_FRAMES    256
 #define DMA_FRAMES    3072           // 6 descriptors x 512 frames
-#define HUD_MS        2000
-#define OV_TOP        22             // playback overlay: top strip height
-#define OV_BOT        28             // playback overlay: bottom strip height
+#define HUD_MS        3000
+#define SCR_W         320
+#define SCR_H         240
+#define OV_TOP        24             // playback overlay: top strip height
+#define OV_BOT        24             // playback overlay: bottom strip height
+#define OV_H          24             // strip buffer height (>= both of the above)
 #define INFO_H        16             // image viewer info strip height
+#define LIM_LOOK      64             // limiter look-ahead, samples (~1.5 ms)
+#define LIM_CEIL      32000          // limiter ceiling, just under full scale
 #define RESUME_SLOTS  48
 #define ROWS          11
 #define ROW_H         18
@@ -51,8 +58,11 @@
 #define MAX_ENTRIES   500
 #define VOL_MAX       200
 #define VOL_DEFAULT   120
-#define IMG_MAX_PIXELS (1600UL * 1200UL)       // 3.84 MB of RGB565
-#define IMG_FILE_MAX   (3UL * 1024 * 1024)     // largest JPEG file we load
+#define IMG_MAX_W      1600
+#define IMG_MAX_H      1200
+#define IMG_MAX_PIXELS ((uint32_t)IMG_MAX_W * IMG_MAX_H)   // 3.84 MB of RGB565
+#define IMG_FILE_MAX   (8UL * 1024 * 1024)     // largest JPEG file we open
+#define JPG_POOL       4096                    // ROM decoder work area
 
 #define C_BLACK  0x0000
 #define C_WHITE  0xFFFF
@@ -96,6 +106,45 @@ struct Shot {
 };
 struct Resume { std::string path; uint32_t ms; uint32_t durMs; };
 struct ImgView { float cx, cy; int zoom; };
+// A block of RGB565 pixels that sits at screen position (x, y).
+struct Canvas { uint16_t *px; int x, y, w, h; };
+struct JpegSrc { int fd; size_t have, pos; uint32_t polled; bool cancel; };
+// Look-ahead peak limiter: turns the level down smoothly instead of bending
+// the waveform. One instance, owned by the audio task.
+struct Limiter {
+  int32_t line[LIM_LOOK];            // delayed samples
+  int pos, hold;
+  float env, gain, step;
+
+  void reset() {
+    memset(line, 0, sizeof(line));
+    pos = hold = 0;
+    env = step = 0;
+    gain = 1;
+  }
+  // rel: per-sample release coefficient. Output lags input by LIM_LOOK samples.
+  int16_t run(int32_t v, float rel) {
+    const float a = (float)(v < 0 ? -v : v);
+    if (a > env) { env = a; hold = LIM_LOOK + 1; }     // instant attack
+    else if (hold) hold--;
+    else env -= env * rel;                             // smooth release
+
+    const float want = env > LIM_CEIL ? LIM_CEIL / env : 1.0f;
+    if (want < gain) {               // ramp down before the peak comes out
+      const float s = (gain - want) / LIM_LOOK;
+      if (s > step) step = s;
+      gain -= step;
+      if (gain <= want) { gain = want; step = 0; }
+    } else {
+      gain = want;
+      step = 0;
+    }
+    int32_t out = (int32_t)(line[pos] * gain);
+    line[pos] = v;
+    pos = (pos + 1) % LIM_LOOK;
+    return (int16_t)(out > 32767 ? 32767 : out < -32767 ? -32767 : out);
+  }
+};
 
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
@@ -105,6 +154,8 @@ static StreamBufferHandle_t audioSB;
 static QueueHandle_t freeQ, readyQ, fbFreeQ, showQ;
 static jpeg_dec_handle_t jpeg;
 static AviStream avi;
+// display task only: clean video pixels under the two strips, and a work buffer
+static uint16_t *underTop, *underBot, *stripBuf;
 
 static volatile bool abortFile;
 static volatile bool audioRun, audioPaused, audioStarved, audioIdle = true;
@@ -308,32 +359,95 @@ static bool sameHud(const Hud &a, const Hud &b) {
          !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
-// Display task only. Text goes on dark cells; the video was stippled already.
-// old == nullptr: repaint everything (a fresh video frame just covered it).
-static void hudDraw(const Hud &h, const Hud *old) {
-  const bool all = !old || !old->on;
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_WHITE, C_BLACK);
-  if (all || strcmp(h.l1, old->l1)) { gfx->setCursor(4, 3);  gfx->printf("%-52.52s", h.l1); }
-  if (all || strcmp(h.l2, old->l2)) { gfx->setCursor(4, 12); gfx->printf("%-52.52s", h.l2); }
-  if (all || strcmp(h.t1, old->t1)) {
-    gfx->setCursor(4, 240 - OV_BOT + 3);
-    gfx->printf("%-52.52s", h.t1);
-  }
-  if (all || h.fill != old->fill) {
-    const int y = 240 - OV_BOT + 17;                  // thin 3 px progress bar
-    gfx->fillRect(4, y, h.fill, 3, C_GREEN);
-    gfx->fillRect(4 + h.fill, y, 312 - h.fill, 3, C_GRAY);
+// ----------------------------------------------------------------- overlay
+// Everything is drawn into RAM first and reaches the panel in one transfer, so
+// there is never a moment with video but no text (that was the flicker).
+static void cvFill(const Canvas &c, int x, int y, int w, int h, uint16_t color) {
+  const int x0 = max(x, c.x), x1 = min(x + w, c.x + c.w);
+  const int y0 = max(y, c.y), y1 = min(y + h, c.y + c.h);
+  for (int yy = y0; yy < y1; yy++) {
+    uint16_t *p = c.px + (size_t)(yy - c.y) * c.w;
+    for (int xx = x0; xx < x1; xx++) p[xx - c.x] = color;
   }
 }
 
-// 50% checkerboard: black out every second pixel of the screen rows [y0, y1)
-// that this frame covers. Done in the frame's own buffer, so no extra memory.
-static void stippleRows(uint16_t *px, const Shot &s, int y0, int y1) {
-  int a = max(y0, (int)s.y), b = min(y1, (int)s.y + (int)s.h);
+// 50% checkerboard: black out every second pixel of the screen rows [y0, y1).
+static void cvStipple(const Canvas &c, int y0, int y1) {
+  const int a = max(y0, c.y), b = min(y1, c.y + c.h);
   for (int y = a; y < b; y++) {
-    uint16_t *p = px + (size_t)(y - s.y) * s.w;
-    for (int x = (y + s.x) & 1; x < (int)s.w; x += 2) p[x] = 0;
+    uint16_t *p = c.px + (size_t)(y - c.y) * c.w;
+    for (int x = (y + c.x) & 1; x < c.w; x += 2) p[x] = 0;
+  }
+}
+
+static void cvGlyphs(const Canvas &c, int x, int y, const char *s, uint16_t color) {
+  if (y >= c.y + c.h || y + FONT_H <= c.y) return;
+  for (; *s && x < SCR_W; s++, x += FONT_W) {
+    uint8_t ch = (uint8_t)*s;
+    if (ch < 32 || ch > 126) ch = '?';
+    const uint8_t *g = FONT6X12[ch - 32];
+    for (int row = 0; row < FONT_H; row++) {
+      const int yy = y + row - c.y;
+      if (!g[row] || yy < 0 || yy >= c.h) continue;
+      uint16_t *p = c.px + (size_t)yy * c.w;
+      for (int col = 0; col < FONT_W; col++) {
+        const int xx = x + col - c.x;
+        if ((g[row] & (0x80 >> col)) && xx >= 0 && xx < c.w) p[xx] = color;
+      }
+    }
+  }
+}
+
+static void cvText(const Canvas &c, int x, int y, const char *s) {
+  cvGlyphs(c, x + 1, y + 1, s, C_BLACK);             // drop shadow
+  cvGlyphs(c, x, y, s, C_WHITE);
+}
+
+// Draws whatever part of the playback overlay falls inside the canvas.
+static void hudCompose(const Canvas &c, const Hud &h) {
+  const int by = SCR_H - OV_BOT;
+  cvStipple(c, 0, OV_TOP);
+  cvStipple(c, by, SCR_H);
+  cvText(c, 4, 0, h.l1);
+  cvText(c, 4, 11, h.l2);
+  cvText(c, 4, by + 2, h.t1);
+  cvFill(c, 4, by + 18, h.fill, 3, C_GREEN);         // thin 3 px progress bar
+  cvFill(c, 4 + h.fill, by + 18, 312 - h.fill, 3, C_GRAY);
+}
+
+// Remember the video pixels under both strips (black where there is no video),
+// so the overlay can be redrawn or removed while paused without decoding.
+static void saveUnder(const uint16_t *px, const Shot &s) {
+  for (int i = 0; i < 2; i++) {
+    uint16_t *dst = i ? underBot : underTop;
+    const int y0 = i ? SCR_H - OV_H : 0;
+    memset(dst, 0, SCR_W * OV_H * 2);
+    for (int y = max(y0, (int)s.y); y < min(y0 + OV_H, (int)s.y + (int)s.h); y++)
+      memcpy(dst + (size_t)(y - y0) * SCR_W + s.x, px + (size_t)(y - s.y) * s.w, s.w * 2);
+  }
+}
+
+// Builds one strip in stripBuf; returns its first screen row.
+static int stripRender(int i, const Hud &h) {
+  const int y0 = i ? SCR_H - OV_H : 0;
+  memcpy(stripBuf, i ? underBot : underTop, SCR_W * OV_H * 2);
+  const Canvas c = {stripBuf, 0, y0, SCR_W, OV_H};
+  if (h.on) hudCompose(c, h);
+  return y0;
+}
+
+// Sends only the parts of the strip that the video frame does not cover.
+static void stripOutside(int y0, const Shot &s) {
+  const int right = s.x + s.w;
+  for (int r = 0; r < OV_H; r++) {
+    const int y = y0 + r;
+    uint16_t *row = stripBuf + (size_t)r * SCR_W;
+    if (y < s.y || y >= s.y + (int)s.h) {
+      gfx->draw16bitRGBBitmap(0, y, row, SCR_W, 1);
+    } else {
+      if (s.x > 0) gfx->draw16bitRGBBitmap(0, y, row, s.x, 1);
+      if (right < SCR_W) gfx->draw16bitRGBBitmap(right, y, row + right, SCR_W - right, 1);
+    }
   }
 }
 
@@ -382,25 +496,6 @@ static void audioSetRate(uint32_t hz) {
   else wantRate = curRate;           // keep going at the old rate
 }
 
-// Smooth limiter instead of a hard int16 clamp. Linear up to 80% of full scale,
-// then a cubic knee (slope 1 at the knee, slope 0 at the top) that reaches full
-// scale at 140%: y = K + R * (1 - (1 - u/D)^3). Anything above is held at the top.
-static inline int16_t softLimit(int32_t v) {
-  const int32_t K = 26214;           // 0.8 * 32768
-  const int32_t R = 32767 - K;       // headroom left above the knee
-  const int32_t D = 3 * R;           // knee length, makes the slope exactly 1
-  int32_t a = v < 0 ? -v : v;
-  if (a > K) {
-    int32_t u = a - K;
-    if (u >= D) a = 32767;
-    else {
-      float t = 1.0f - (float)u / (float)D;
-      a = K + (int32_t)((float)R * (1.0f - t * t * t));
-    }
-  }
-  return (int16_t)(v < 0 ? -a : a);
-}
-
 // Linear-interpolation resampler: handles the file rate and playback speed.
 static void audioTask(void *) {
   static uint8_t in[1024];
@@ -408,6 +503,8 @@ static void audioTask(void *) {
   size_t len = 0, pos = 0;
   int32_t s0 = 0, s1 = 0;
   uint32_t phase = 0x10000;          // 16.16 position between s0 and s1
+  static Limiter lim;
+  lim.reset();
 
   for (;;) {
     if (wantRate != curRate) audioSetRate(wantRate);
@@ -416,6 +513,7 @@ static void audioTask(void *) {
       len = pos = 0;
       s0 = s1 = 0;
       phase = 0x10000;
+      lim.reset();
       audioStarved = false;
       audioIdle = true;              // stream buffer is now free to reset
     } else if (!audioPaused) {
@@ -425,6 +523,7 @@ static void audioTask(void *) {
       const uint32_t step =
           (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / curRate);
       const int vol = muted ? 0 : volumePct;
+      const float release = 1.0f / (0.2f * curRate);   // about 200 ms
       bool dry = false;
       while (n < OUT_FRAMES && !dry) {
         while (phase >= 0x10000) {
@@ -445,7 +544,7 @@ static void audioTask(void *) {
         if (dry) break;
         int32_t v = s0 + (((s1 - s0) * (int32_t)(phase >> 1)) >> 15);
         v = v * vol / 100;
-        out[2 * n] = out[2 * n + 1] = softLimit(v);     // same sample in L and R
+        out[2 * n] = out[2 * n + 1] = lim.run(v, release);   // same in L and R
         n++;
         phase += step;
       }
@@ -498,22 +597,29 @@ static void displayTask(void *) {
   Shot s;
   for (;;) {
     xQueueReceive(showQ, &s, portMAX_DELAY);
-    if (s.fresh) drawn.on = false;
+    if (s.fresh) {
+      drawn.on = false;
+      if (s.fb < 0) {                // audio only: plain black behind the text
+        memset(underTop, 0, SCR_W * OV_H * 2);
+        memset(underBot, 0, SCR_W * OV_H * 2);
+      }
+    }
+    const bool changed = s.fresh || !sameHud(s.hud, drawn);
     if (s.fb >= 0) {
       uint16_t *px = fb[s.fb];
-      if (s.hud.on) {
-        stippleRows(px, s, 0, OV_TOP);
-        stippleRows(px, s, 240 - OV_BOT, 240);
-      } else if (drawn.on && (s.x > 0 || s.y > 0)) {
-        gfx->fillRect(0, 0, 320, OV_TOP, C_BLACK);               // letterboxed
-        gfx->fillRect(0, 240 - OV_BOT, 320, OV_BOT, C_BLACK);
-      }
+      saveUnder(px, s);
+      if (s.hud.on) hudCompose({px, s.x, s.y, s.w, s.h}, s.hud);
       // RGB565 little-endian, row stride = decoded width * 2
       gfx->draw16bitRGBBitmap(s.x, s.y, px, s.w, s.h);
       xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
-      if (s.hud.on) hudDraw(s.hud, nullptr);
-    } else if (s.hud.on) {
-      hudDraw(s.hud, &drawn);
+      // letterbox / pillarbox parts of the strips: only when the text changes
+      if ((s.w < SCR_W || s.h < SCR_H) && changed && (s.hud.on || drawn.on))
+        for (int i = 0; i < 2; i++) stripOutside(stripRender(i, s.hud), s);
+    } else if (changed && (s.hud.on || drawn.on)) {   // paused or audio only
+      for (int i = 0; i < 2; i++) {
+        const int y0 = stripRender(i, s.hud);
+        gfx->draw16bitRGBBitmap(0, y0, stripBuf, SCR_W, OV_H);
+      }
     }
     drawn = s.hud;
     shotsDone = shotsDone + 1;
@@ -700,7 +806,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   MediaClock clock;
   startPipeline(clock);
 
-  bool fresh = true, needFrame = true, finished = false, reseek = false;
+  bool fresh = true, needFrame = true, finished = false;
   Hud lastHud = {};
 
   while (!stopRequested && !skipDelta) {
@@ -709,14 +815,9 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     if (stopRequested || skipDelta) break;
 
     const bool wantHud = hudWanted();
-    // Paused and the overlay appeared or vanished: the stippled pixels are
-    // already on screen, so decode the current frame again to repaint it.
-    if (paused && !needFrame && wantHud != lastHud.on) reseek = true;
-
-    if (seekDeltaMs || reseek) {
+    if (seekDeltaMs) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
       seekDeltaMs = 0;
-      reseek = false;
       if (durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
       if (target < 0) target = 0;
       stopPipeline();
@@ -733,7 +834,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     Hud hud = makeHud(name, posMs, durMs, wantHud, src);
     if (paused && !needFrame) {
       clock.now();
-      if (hud.on && !sameHud(hud, lastHud)) {
+      if (!sameHud(hud, lastHud)) {   // also removes it, no re-decode
         Shot s = {};
         s.fb = -1;
         s.hud = hud;
@@ -902,7 +1003,8 @@ static PlayResult playWav(const std::string &path, const char *name) {
 
 // ------------------------------------------------------------ image viewer
 static uint16_t *imgBuf = nullptr;     // decoded RGB565, OPI PSRAM
-static int imgW = 0, imgH = 0;
+static int imgW = 0, imgH = 0;         // decoded size
+static int imgFullW = 0, imgFullH = 0; // size stored in the file
 
 static void imgFree() {
   heap_caps_free(imgBuf);              // NULL is fine
@@ -933,43 +1035,6 @@ static bool imgAlloc(size_t bytes) {
   return imgBuf != nullptr;
 }
 
-static bool loadJpeg(const std::string &path, const char **err) {
-  int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) { *err = "Cannot open file"; return false; }
-  off_t sz = lseek(fd, 0, SEEK_END);
-  lseek(fd, 0, SEEK_SET);
-  if (sz <= 0 || (uint32_t)sz > IMG_FILE_MAX) {
-    ::close(fd);
-    *err = "JPEG over 3 MB";
-    return false;
-  }
-  uint8_t *in = (uint8_t *)heap_caps_aligned_alloc(16, ((size_t)sz + 15) & ~(size_t)15,
-                                                   MALLOC_CAP_SPIRAM);
-  bool ok = false;
-  if (!in) *err = "Out of PSRAM";
-  else if (!readFull(fd, in, sz)) *err = "Read error";
-  else {
-    jpeg_dec_io_t io = {};
-    jpeg_dec_header_info_t info = {};
-    io.inbuf = in;
-    io.inbuf_len = sz;
-    int need = 0;
-    if (jpeg_dec_parse_header(jpeg, &io, &info) != JPEG_ERR_OK) *err = "Not a baseline JPEG";
-    else if ((uint32_t)info.width * info.height > IMG_MAX_PIXELS) *err = "Too big (max 1600x1200)";
-    else if (jpeg_dec_get_outbuf_len(jpeg, &need) != JPEG_ERR_OK) *err = "JPEG header error";
-    else if (!imgAlloc(max((size_t)need, (size_t)info.width * info.height * 2))) *err = "Out of PSRAM";
-    else {
-      io.outbuf = (uint8_t *)imgBuf;
-      if (jpeg_dec_process(jpeg, &io) != JPEG_ERR_OK) *err = "JPEG decode failed";
-      else { imgW = info.width; imgH = info.height; ok = true; }
-    }
-  }
-  heap_caps_free(in);
-  ::close(fd);
-  if (!ok) imgFree();
-  return ok;
-}
-
 static void maskInfo(uint32_t m, int &sh, uint32_t &mx) {
   sh = 0;
   mx = 0;
@@ -984,6 +1049,116 @@ static inline uint8_t maskComp(uint32_t v, uint32_t m, int sh, uint32_t mx) {
 
 static inline uint16_t pack565(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+
+// JPEG stills go through the ROM's TJpgDec: it reads the file in small pieces
+// (no 8 MB input buffer), saturates every colour channel, and can shrink by
+// 1/2, 1/4 or 1/8 while decoding.
+static UINT jpgIn(JDEC *jd, BYTE *buf, UINT n) {
+  JpegSrc *s = (JpegSrc *)jd->device;
+  UINT done = 0;
+  while (done < n) {
+    if (s->pos == s->have) {
+      ssize_t r = ::read(s->fd, ioBuf, IO_BUF_SZ);
+      if (r <= 0) break;
+      s->have = r;
+      s->pos = 0;
+    }
+    const size_t c = min((size_t)(n - done), s->have - s->pos);
+    if (buf) memcpy(buf + done, ioBuf + s->pos, c);      // null = skip
+    s->pos += c;
+    done += c;
+  }
+  return done;
+}
+
+static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
+  JpegSrc *s = (JpegSrc *)jd->device;
+  const uint8_t *p = (const uint8_t *)bitmap;            // R, G, B bytes
+  for (int y = r->top; y <= r->bottom; y++)
+    for (int x = r->left; x <= r->right; x++, p += 3)
+      if (x < imgW && y < imgH) imgBuf[(size_t)y * imgW + x] = pack565(p[0], p[1], p[2]);
+  if (millis() - s->polled > 50) {                       // keep the pad alive
+    s->polled = millis();
+    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) s->cancel = true;
+    vTaskDelay(1);
+  }
+  return s->cancel ? 0 : 1;
+}
+
+// Fallback for what the ROM decoder rejects (greyscale, unusual sampling):
+// esp_new_jpeg with the whole file in PSRAM, up to 1600x1200.
+static bool loadJpegSimd(int fd, size_t sz, const char **err) {
+  if (lseek(fd, 0, SEEK_SET) < 0) { *err = "Read error"; return false; }
+  uint8_t *in = (uint8_t *)heap_caps_aligned_alloc(16, (sz + 15) & ~(size_t)15, MALLOC_CAP_SPIRAM);
+  bool ok = false;
+  if (!in) *err = "Out of PSRAM";
+  else if (!readFull(fd, in, sz)) *err = "Read error";
+  else {
+    jpeg_dec_io_t io = {};
+    jpeg_dec_header_info_t info = {};
+    io.inbuf = in;
+    io.inbuf_len = sz;
+    int need = 0;
+    if (jpeg_dec_parse_header(jpeg, &io, &info) != JPEG_ERR_OK) *err = "Progressive/unsupported";
+    else if ((uint32_t)info.width * info.height > IMG_MAX_PIXELS) *err = "Too big for this type";
+    else if (jpeg_dec_get_outbuf_len(jpeg, &need) != JPEG_ERR_OK) *err = "JPEG header error";
+    else if (!imgAlloc(max((size_t)need, (size_t)info.width * info.height * 2))) *err = "Out of PSRAM";
+    else {
+      io.outbuf = (uint8_t *)imgBuf;
+      if (jpeg_dec_process(jpeg, &io) != JPEG_ERR_OK) *err = "JPEG decode failed";
+      else {
+        imgW = imgFullW = info.width;
+        imgH = imgFullH = info.height;
+        ok = true;
+      }
+    }
+  }
+  heap_caps_free(in);
+  return ok;
+}
+
+// On failure *err says why; *err == nullptr means the user cancelled.
+static bool loadJpeg(const std::string &path, const char **err) {
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) { *err = "Cannot open file"; return false; }
+  off_t sz = lseek(fd, 0, SEEK_END);
+  lseek(fd, 0, SEEK_SET);
+  if (sz <= 0 || (uint32_t)sz > IMG_FILE_MAX) {
+    ::close(fd);
+    *err = "JPEG over 8 MB";
+    return false;
+  }
+  void *pool = heap_caps_malloc(JPG_POOL, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!pool) { ::close(fd); *err = "Out of RAM"; return false; }
+
+  JpegSrc src = {fd, 0, 0, millis(), false};
+  JDEC jd;
+  bool ok = false;
+  if (jd_prepare(&jd, jpgIn, pool, JPG_POOL, &src) != JDR_OK) {      // header only
+    ok = loadJpegSimd(fd, sz, err);
+  } else {
+    int scale = 0;                   // smallest shrink that fits 1600x1200
+    while (scale < 3 && ((jd.width >> scale) > IMG_MAX_W || (jd.height >> scale) > IMG_MAX_H))
+      scale++;
+    imgFullW = jd.width;
+    imgFullH = jd.height;
+    imgW = jd.width >> scale;
+    imgH = jd.height >> scale;
+    if (imgW < 1 || imgH < 1 || imgW > IMG_MAX_W || imgH > IMG_MAX_H) *err = "Image too large";
+    else if (!imgAlloc((size_t)imgW * imgH * 2)) *err = "Out of PSRAM";
+    else {
+      memset(imgBuf, 0, (size_t)imgW * imgH * 2);
+      const JRESULT r = jd_decomp(&jd, jpgOut, scale);
+      if (src.cancel) *err = nullptr;
+      else if (r != JDR_OK) *err = "JPEG decode failed";
+      else ok = true;
+    }
+  }
+  heap_caps_free(pool);
+  ::close(fd);
+  if (!ok) imgFree();
+  return ok;
 }
 
 // Uncompressed 24-bit, 32-bit and 16-bit (555 or 565 bit-fields) BMP. Huge
@@ -1044,6 +1219,8 @@ static bool loadBmp(const std::string &path, const char **err) {
     if (!good) { *err = "Truncated BMP"; break; }
     imgW = ow;
     imgH = oh;
+    imgFullW = w;
+    imgFullH = ah;
     ok = true;
   } while (false);
   heap_caps_free(row);
@@ -1072,7 +1249,7 @@ static inline uint16_t avg4(uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
 }
 
 // Renders the view into fb[0] (idle while no video plays) and shows it.
-static void imgRender(const ImgView &v, bool info, const char *name) {
+static void imgRender(const ImgView &v, bool info, const char *name, const char *src) {
   uint16_t *o = fb[0];
   const float S = imgFit() * v.zoom, inv = 1.0f / S;
   const float x0 = v.cx - 160.0f * inv, y0 = v.cy - 120.0f * inv;
@@ -1102,19 +1279,18 @@ static void imgRender(const ImgView &v, bool info, const char *name) {
       }
     }
   }
-  if (info) {                                      // stipple the bottom strip
-    for (int y = 240 - INFO_H; y < 240; y++)
-      for (int x = y & 1; x < 320; x += 2) o[y * 320 + x] = 0;
+  if (info) {                                      // composed before the blit
+    char size[24], line[54];
+    if (imgW != imgFullW || imgH != imgFullH)
+      snprintf(size, sizeof(size), "%dx%d>%dx%d", imgFullW, imgFullH, imgW, imgH);
+    else
+      snprintf(size, sizeof(size), "%dx%d", imgW, imgH);
+    snprintf(line, sizeof(line), "%-20.20s %s %dx %s", name, size, v.zoom, src);
+    const Canvas c = {o, 0, 0, SCR_W, SCR_H};
+    cvStipple(c, SCR_H - INFO_H, SCR_H);
+    cvText(c, 4, SCR_H - INFO_H + 1, line);
   }
   gfx->draw16bitRGBBitmap(0, 0, o, 320, 240);
-  if (info) {
-    char line[54];
-    snprintf(line, sizeof(line), "%-22.22s %4dx%-4d  %dx", name, imgW, imgH, v.zoom);
-    gfx->setTextSize(1);
-    gfx->setTextColor(C_WHITE, C_BLACK);
-    gfx->setCursor(4, 240 - INFO_H + 4);
-    gfx->printf("%-52.52s", line);
-  }
 }
 
 // PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring image.
@@ -1123,6 +1299,7 @@ static PlayResult viewImage(const std::string &path, const char *name) {
   message("Loading image...");
   bool ok = hasExt(name, ".bmp") ? loadBmp(path, &err) : loadJpeg(path, &err);
   if (!ok) {
+    if (!err) return PLAY_STOP;        // cancelled while loading
     message("Cannot show image", err);
     return PLAY_BAD;
   }
@@ -1160,7 +1337,7 @@ static PlayResult viewImage(const std::string &path, const char *name) {
     }
     if (dirty) {
       clampView(v);
-      imgRender(v, info, name);
+      imgRender(v, info, name, sourceOf(path));
       dirty = false;
     } else {
       delay(5);
@@ -1442,6 +1619,10 @@ void setup() {
   for (int i = 0; i < 2; i++)
     if (!(fb[i] = (uint16_t *)heap_caps_aligned_alloc(16, FB_BYTES, MALLOC_CAP_SPIRAM)))
       fatal("Frame buffer alloc");
+  underTop = (uint16_t *)heap_caps_malloc(SCR_W * OV_H * 2, MALLOC_CAP_SPIRAM);
+  underBot = (uint16_t *)heap_caps_malloc(SCR_W * OV_H * 2, MALLOC_CAP_SPIRAM);
+  stripBuf = (uint16_t *)heap_caps_malloc(SCR_W * OV_H * 2, MALLOC_CAP_SPIRAM);
+  if (!underTop || !underBot || !stripBuf) fatal("Overlay alloc");
   ioBuf = (uint8_t *)heap_caps_aligned_alloc(16, IO_BUF_SZ, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   audioStore = (uint8_t *)heap_caps_malloc(AUDIO_BUF_SZ + 1, MALLOC_CAP_SPIRAM);
   if (!ioBuf || !audioStore) fatal("Buffer alloc");
