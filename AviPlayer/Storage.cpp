@@ -3,8 +3,9 @@
 #include <SD.h>
 #include <string.h>
 #include "usb/usb_host.h"
-#include "usb/msc_host.h"
-#include "usb/msc_host_vfs.h"
+// Top-level header of the CI-built library: this is what lets arduino-cli
+// find it. It pulls in usb/msc_host.h and usb/msc_host_vfs.h.
+#include <usb_host_msc.h>
 // Only the SD pin numbers are needed here; keep them in one place.
 #include "PinsStorage.h"
 
@@ -34,8 +35,11 @@ static void usbLibTask(void *) {
 }
 
 static void mscEvent(const msc_host_event_t *event, void *) {
-  if (event->event == MSC_DEVICE_CONNECTED) usbAddr = event->device.address;
-  else if (event->event == MSC_DEVICE_DISCONNECTED) usbGone = true;
+  // The enum is declared inside the struct, so C++ needs the struct scope.
+  if (event->event == msc_host_event_t::MSC_DEVICE_CONNECTED)
+    usbAddr = event->device.address;
+  else if (event->event == msc_host_event_t::MSC_DEVICE_DISCONNECTED)
+    usbGone = true;
 }
 
 static bool startUsb() {
