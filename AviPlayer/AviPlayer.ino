@@ -1,12 +1,14 @@
-// MJPEG + PCM AVI and WAV player + JPEG/BMP image viewer for ESP32-S3-N16R8.
+// MJPEG + PCM AVI and WAV player, JPEG/BMP image viewer, text reader and file
+// browser for ESP32-S3-N16R8.
 // Based on the idea of moononournation/aviPlayer.
 //
 // Core 0: reader task (video), audio task, display task
 // Core 1: loop() = browser, controller, JPEG decode + A/V sync, WAV reading,
-//         image viewer
+//         image viewer, text reader
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <math.h>
@@ -61,6 +63,12 @@
 #define IMG_MAX_PIXELS ((uint32_t)IMG_MAX_W * IMG_MAX_H)   // 3.84 MB of RGB565
 #define IMG_FILE_MAX   (8UL * 1024 * 1024)     // largest JPEG file we open
 #define JPG_POOL       4096                    // ROM decoder work area
+#define TXT_SEG        1000                    // longer lines are split here
+#define TXT_MAX_LINES  (512UL * 1024)          // line index: at most 2 MB PSRAM
+#define TXT_WIN        8192                    // file window used for drawing
+#define TXT_XL         4200                    // one line with tabs expanded
+#define TXT_COLS       53                      // 6 px font on 320 px
+#define TXT_MARKS      16                      // remembered reading positions
 
 #define C_BLACK  0x0000
 #define C_WHITE  0xFFFF
@@ -70,6 +78,7 @@
 #define C_GREEN  0x07E0
 #define C_DKGRN  0x0320
 #define C_CYAN   0x07FF
+#define C_PINK   0xFC9F                        // text files in the browser
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPIDMA(
     TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED /* MISO */);
@@ -89,7 +98,10 @@ enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLA
 // ONCE: a finished file returns to the browser. REPEAT 1: it starts again.
 enum PlayMode { MODE_ONCE, MODE_REPEAT };
 
-enum FileKind { K_NONE, K_AV, K_IMG };
+enum FileKind { K_NONE, K_AV, K_IMG, K_TXT };
+
+enum EntryType { E_UP, E_DIR, E_FILE, E_DRIVE };     // order = sort grouping
+enum SortKey { S_NAME, S_DATE, S_TYPE };
 
 // All struct/enum types live up here so Arduino's generated prototypes see them.
 struct Frame { int slot; uint32_t len; uint32_t index; };   // slot -1 = end
@@ -112,6 +124,20 @@ struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
 struct Canvas { uint16_t *px; int x, y, w, h; };
 struct JpegSrc { int fd; size_t have, pos; uint32_t polled; bool cancel; };
+struct Entry { std::string name; uint8_t type; uint32_t mtime; };
+struct Repeat { int last; uint32_t next; };          // auto-repeat for held keys
+struct TextDoc {
+  int fd;
+  uint32_t bytes;                    // real file size
+  uint32_t size;                     // readable size (less if capped or failing)
+  uint32_t scanned;                  // indexed up to here
+  uint32_t *off;                     // start of every line (PSRAM)
+  uint32_t n, cap, seg;
+  bool brk, done, full, bad;
+  uint32_t winPos, winLen;
+};
+struct TextPos { uint32_t line; int sub; };          // sub = wrapped row
+struct Bookmark { std::string path; uint32_t line; };
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
 static uint8_t *ioBuf, *audioStore;
@@ -189,6 +215,8 @@ static bool hasExt(const char *n, const char *ext) {
 static FileKind kindOf(const char *n) {
   if (hasExt(n, ".avi") || hasExt(n, ".wav")) return K_AV;
   if (hasExt(n, ".jpg") || hasExt(n, ".jpeg") || hasExt(n, ".bmp")) return K_IMG;
+  for (const char *e : {".txt", ".md", ".csv", ".ini", ".log", ".json", ".xml"})
+    if (hasExt(n, e)) return K_TXT;
   return K_NONE;
 }
 
@@ -244,6 +272,35 @@ static uint16_t waitMs(uint32_t ms) {
   uint32_t t = millis();
   while (millis() - t < ms) { k |= pollInput(); delay(5); }
   return k;
+}
+
+// Held direction from the D-pad or the left stick (dominant axis only).
+static int heldVertical(int dead) {
+  if (padDpad & PAD_UP) return -1;
+  if (padDpad & PAD_DOWN) return 1;
+  if (abs((int)padSY) > dead && abs((int)padSY) >= abs((int)padSX)) return padSY < 0 ? -1 : 1;
+  return 0;
+}
+
+static int heldHorizontal(int dead) {
+  if (padDpad & PAD_LEFT) return -1;
+  if (padDpad & PAD_RIGHT) return 1;
+  if (abs((int)padSX) > dead && abs((int)padSX) > abs((int)padSY)) return padSX < 0 ? -1 : 1;
+  return 0;
+}
+
+// Returns dir when a step is due: at once, after `first` ms, then every `every`.
+static int repeatStep(Repeat &r, int dir, uint32_t first, uint32_t every) {
+  if (dir != r.last) {
+    r.last = dir;
+    r.next = millis() + first;
+    return dir;
+  }
+  if (dir && (int32_t)(millis() - r.next) >= 0) {
+    r.next = millis() + every;
+    return dir;
+  }
+  return 0;
 }
 
 static int brightShown() { return backlight * 100 / 255; }
@@ -1395,15 +1452,364 @@ static PlayResult viewImage(const std::string &path, const char *name) {
   return result;
 }
 
+// ------------------------------------------------------------- text reader
+// The file stays on the drive. Only an index of line starts (4 bytes per line)
+// is kept in PSRAM, built 32 KB at a time while the first page is already shown.
+static uint8_t txtWin[TXT_WIN] __attribute__((aligned(4)));
+static char txtXl[TXT_XL];
+static bool txtWrapPref = true, txtWrap = true, txtBars = true;
+static int txtTheme = 0;
+static std::vector<Bookmark> bookmarks;          // RAM only, like resume
+
+static uint32_t txtAvail(const TextDoc &d) {     // lines that are complete
+  return d.done ? d.n : (d.n ? d.n - 1 : 0);
+}
+
+static void txtIndexStep(TextDoc &d) {
+  if (d.done) return;
+  const size_t want = min((uint32_t)IO_BUF_SZ, d.size - d.scanned);
+  ssize_t r = -1;
+  if (lseek(d.fd, d.scanned, SEEK_SET) >= 0) r = ::read(d.fd, ioBuf, want);
+  if (r <= 0) {
+    d.bad = d.done = true;
+    d.size = d.scanned;
+    return;
+  }
+  for (ssize_t i = 0; i < r; i++) {
+    const uint8_t c = ioBuf[i];
+    // new line after '\n', or forced (not inside a UTF-8 character)
+    if (d.brk || (d.seg >= TXT_SEG && (c & 0xC0) != 0x80) || d.seg >= TXT_SEG + 3) {
+      if (d.n == d.cap) {
+        d.full = d.done = true;
+        d.size = d.scanned + i;
+        return;
+      }
+      d.off[d.n++] = d.scanned + i;
+      d.seg = 0;
+      d.brk = false;
+    }
+    d.seg++;
+    if (c == '\n') d.brk = true;
+  }
+  d.scanned += r;
+  if (d.scanned >= d.size) d.done = true;
+}
+
+// Index until `line` is available. false = cancelled with Circle / Square.
+static bool txtEnsure(TextDoc &d, uint32_t line) {
+  uint32_t shown = millis();
+  while (!d.done && txtAvail(d) <= line) {
+    txtIndexStep(d);
+    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) return false;
+    if (millis() - shown > 300) {
+      shown = millis();
+      char pct[24];
+      snprintf(pct, sizeof(pct), "%u%%   O: cancel",
+               (unsigned)((uint64_t)d.scanned * 100 / d.size));
+      message("Indexing...", pct);
+    }
+    delay(1);
+  }
+  return true;
+}
+
+static const uint8_t *txtBytes(TextDoc &d, uint32_t off, uint32_t len) {
+  if (off < d.winPos || off + len > d.winPos + d.winLen) {
+    d.winPos = off > TXT_WIN / 2 ? (off - TXT_WIN / 2) & ~511u : 0;
+    d.winLen = 0;
+    if (lseek(d.fd, d.winPos, SEEK_SET) < 0) return nullptr;
+    while (d.winLen < TXT_WIN) {
+      ssize_t r = ::read(d.fd, txtWin + d.winLen, TXT_WIN - d.winLen);
+      if (r <= 0) break;
+      d.winLen += r;
+    }
+    if (off + len > d.winPos + d.winLen) return nullptr;
+  }
+  return txtWin + (off - d.winPos);
+}
+
+// Line i as printable ASCII in txtXl; returns its length. Tabs are expanded,
+// common UTF-8 punctuation is converted, other non-ASCII shows as '?'.
+static int txtExpand(TextDoc &d, uint32_t i) {
+  if (i >= d.n) return 0;
+  const uint32_t from = d.off[i], to = i + 1 < d.n ? d.off[i + 1] : d.size;
+  const uint32_t len = min(to - from, (uint32_t)(TXT_SEG + 3));
+  const uint8_t *p = txtBytes(d, from, len);
+  if (!p) { d.bad = true; return 0; }
+  int o = 0;
+  for (uint32_t k = 0; k < len && o < TXT_XL - 5;) {
+    const uint8_t c = p[k++];
+    if (c == '\t') {
+      do txtXl[o++] = ' '; while (o & 3);
+    } else if (c == '\r' || c == '\n') {
+      continue;
+    } else if (c < 32 || c == 127) {
+      txtXl[o++] = '.';
+    } else if (c < 128) {
+      txtXl[o++] = c;
+    } else {
+      int more = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 0;
+      uint32_t cp = c & (0x3F >> more);
+      for (; more && k < len && (p[k] & 0xC0) == 0x80; more--) cp = (cp << 6) | (p[k++] & 0x3F);
+      if (cp == 0x2018 || cp == 0x2019) txtXl[o++] = '\'';
+      else if (cp == 0x201C || cp == 0x201D) txtXl[o++] = '"';
+      else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2212) txtXl[o++] = '-';
+      else if (cp == 0x2022 || cp == 0x00B7) txtXl[o++] = '*';
+      else if (cp == 0x00A0) txtXl[o++] = ' ';
+      else if (cp == 0x2026) { memcpy(txtXl + o, "...", 3); o += 3; }
+      else txtXl[o++] = '?';
+    }
+  }
+  txtXl[o] = 0;
+  return o;
+}
+
+// One wrapped row of txtXl: returns where it ends, `next` = start of the next.
+static int txtBreak(int len, int start, int &next) {
+  if (len - start <= TXT_COLS) return next = len;
+  for (int i = start + TXT_COLS; i > start + TXT_COLS / 2; i--)
+    if (txtXl[i] == ' ') { next = i + 1; return i; }
+  return next = start + TXT_COLS;
+}
+
+static int txtRows(TextDoc &d, uint32_t line) {
+  if (!txtWrap) return 1;
+  const int len = txtExpand(d, line);
+  int rows = 0, at = 0;
+  do { txtBreak(len, at, at); rows++; } while (at < len);
+  return rows;
+}
+
+static bool txtUp(TextDoc &d, TextPos &p) {
+  if (p.sub > 0) p.sub--;
+  else if (p.line > 0) { p.line--; p.sub = txtRows(d, p.line) - 1; }
+  else return false;
+  return true;
+}
+
+// Display rows from p to the end of the file, counted no further than limit.
+static int txtBelow(TextDoc &d, const TextPos &p, int limit) {
+  int total = txtRows(d, p.line) - p.sub;
+  for (uint32_t l = p.line + 1; total < limit && l < txtAvail(d); l++) total += txtRows(d, l);
+  return total;
+}
+
+static void txtScroll(TextDoc &d, TextPos &p, int delta, int vis) {
+  for (; delta < 0 && txtUp(d, p); delta++) {}
+  for (; delta > 0 && txtBelow(d, p, vis + 1) > vis; delta--) {
+    if (p.sub + 1 < txtRows(d, p.line)) p.sub++;
+    else { p.line++; p.sub = 0; }
+  }
+}
+
+static void txtSizeText(char *out, size_t cap, uint32_t b) {
+  if (b < 1024) snprintf(out, cap, "%luB", (unsigned long)b);
+  else if (b < 1024 * 1024) snprintf(out, cap, "%.1fK", b / 1024.0f);
+  else snprintf(out, cap, "%.1fM", b / 1048576.0f);
+}
+
+// Draws one page into fb[0] and sends it in one transfer (no flicker).
+// Returns the longest visible line, the limit for horizontal scrolling.
+static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name) {
+  //                                   dark     green    paper
+  static const uint16_t bgs[]   = {C_BLACK, C_BLACK, 0xF79B};
+  static const uint16_t fgs[]   = {0xDEFB,  0x47E8,  0x2104};
+  static const uint16_t heads[] = {C_CYAN,  C_WHITE, 0x0015};
+  static const uint16_t errs[]  = {0xFA8A,  0xFA8A,  0xB000};
+  static const uint16_t warns[] = {C_YELLOW, C_YELLOW, 0x9A60};
+  const Canvas c = {fb[0], 0, 0, SCR_W, SCR_H};
+  cvFill(c, 0, 0, SCR_W, SCR_H, bgs[txtTheme]);
+
+  const int vis = txtBars ? 17 : 20;
+  const bool md = hasExt(name, ".md"), log = hasExt(name, ".log");
+  uint32_t line = top.line, lastEnd = 0;
+  int y = txtBars ? 15 : 0, row = 0, sub = top.sub, longest = 0;
+  while (row < vis && line < txtAvail(d)) {
+    const int len = txtExpand(d, line);
+    longest = max(longest, len);
+    uint16_t color = fgs[txtTheme];
+    if (md && txtXl[0] == '#') color = heads[txtTheme];
+    if (log) {
+      if (strstr(txtXl, "ERR") || strstr(txtXl, "FAIL") || strstr(txtXl, "E ("))
+        color = errs[txtTheme];
+      else if (strstr(txtXl, "WARN") || strstr(txtXl, "W ("))
+        color = warns[txtTheme];
+    }
+    int at = 0, skip = sub;
+    do {
+      char out[TXT_COLS + 1];
+      int from = at, end;
+      if (txtWrap) {
+        end = txtBreak(len, at, at);
+      } else {
+        from = min(hcol, len);
+        end = min(from + TXT_COLS, len);
+        at = len;
+      }
+      if (skip > 0) { skip--; continue; }
+      memcpy(out, txtXl + from, end - from);
+      out[end - from] = 0;
+      cvGlyphs(c, 1, y, out, color);
+      y += FONT_H;
+      row++;
+    } while (at < len && row < vis);
+    lastEnd = line + 1 < d.n ? d.off[line + 1] : d.size;
+    line++;
+    sub = 0;
+  }
+  if (!d.n) cvGlyphs(c, 1, y, "(empty file)", fgs[txtTheme]);
+
+  if (txtBars) {
+    char size[12], info[TXT_COLS + 1], total[16];
+    txtSizeText(size, sizeof(size), d.bytes);
+    cvFill(c, 0, 0, SCR_W, 14, C_NAVY);
+    snprintf(info, sizeof(info), "%-44.44s %8s", name, size);
+    cvGlyphs(c, 1, 1, info, C_WHITE);
+    snprintf(total, sizeof(total), "%lu%s", (unsigned long)txtAvail(d),
+             d.full ? " max" : d.done ? "" : "+");
+    const unsigned pct = d.size ? (unsigned)((uint64_t)lastEnd * 100 / d.size) : 100;
+    snprintf(info, sizeof(info), "L%lu/%s %u%% %s%s",
+             (unsigned long)(d.n ? top.line + 1 : 0), total, pct,
+             txtWrap ? "WRAP" : "H-SCROLL", d.bad ? " READ ERR" : "");
+    cvFill(c, 0, SCR_H - 14, SCR_W, 14, C_NAVY);
+    cvGlyphs(c, 1, SCR_H - 13, info, C_WHITE);
+    const char *keys = "X:wrap L2/R2:ends O:exit";
+    if (strlen(info) + strlen(keys) < TXT_COLS)
+      cvGlyphs(c, SCR_W - 1 - (int)strlen(keys) * FONT_W, SCR_H - 13, keys, C_GRAY);
+  }
+  gfx->draw16bitRGBBitmap(0, 0, fb[0], SCR_W, SCR_H);
+  return longest;
+}
+
+static void viewText(const std::string &path, const char *name) {
+  message("Opening...");
+  TextDoc d = {};
+  d.fd = ::open(path.c_str(), O_RDONLY);
+  const off_t sz = d.fd >= 0 ? lseek(d.fd, 0, SEEK_END) : -1;
+  const char *err = nullptr;
+  uint32_t start = 0;
+  if (sz < 0) err = "Cannot open file";
+  else {
+    d.bytes = d.size = sz;
+    uint8_t bom[3] = {};
+    lseek(d.fd, 0, SEEK_SET);
+    const ssize_t got = ::read(d.fd, bom, 3);
+    if (got == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) start = 3;
+    if (got >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
+      err = "UTF-16 not supported";
+    d.cap = min((uint32_t)sz + 1, (uint32_t)TXT_MAX_LINES);
+    if (!err && !(d.off = (uint32_t *)heap_caps_malloc((size_t)d.cap * 4, MALLOC_CAP_SPIRAM)))
+      err = "Out of PSRAM";
+  }
+  if (err) {
+    if (d.fd >= 0) ::close(d.fd);
+    message("Cannot read file", err);
+    waitMs(2000);
+    return;
+  }
+  d.scanned = start;
+  if (start < d.size) d.off[d.n++] = start;
+  else d.done = true;
+
+  txtWrap = hasExt(name, ".csv") ? false : txtWrapPref;    // tables: no wrap
+  int vis = txtBars ? 17 : 20;
+  TextPos pos = {0, 0};
+  uint32_t mark = 0;
+  for (const auto &b : bookmarks)
+    if (b.path == path) mark = b.line;
+
+  bool open = txtEnsure(d, mark + 40), dirty = true;
+  if (open && txtAvail(d)) pos.line = min(mark, txtAvail(d) - 1);
+  int hcol = 0, longest = 0;
+  Repeat rv = {0, 0}, rh = {0, 0};
+  uint32_t drawnAt = 0;
+
+  while (open) {
+    const uint16_t k = pollInput();
+    if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
+    const TextPos before = pos;
+    const int vd = heldVertical(40);
+    // the further the stick is pushed, the faster it scrolls
+    const uint32_t every = (padDpad & (PAD_UP | PAD_DOWN))
+                               ? 45 : 170 - min(abs((int)padSY), 127);
+    const int step = repeatStep(rv, vd, 300, every);
+    const int page = k & PAD_R1 ? vis - 1 : k & PAD_L1 ? 1 - vis : 0;
+    if ((step || page) && txtAvail(d)) {
+      if (step + page > 0) txtEnsure(d, pos.line + 2 * vis + 2);
+      txtScroll(d, pos, step + page, vis);
+    }
+    if ((k & PAD_L2) && txtAvail(d)) { pos = {0, 0}; hcol = 0; }
+    if ((k & PAD_R2) && txtAvail(d)) {
+      if (txtEnsure(d, UINT32_MAX)) {
+        pos.line = txtAvail(d) - 1;
+        pos.sub = txtRows(d, pos.line) - 1;
+        for (int i = 1; i < vis && txtUp(d, pos); i++) {}
+      }
+      dirty = true;
+    }
+    if (k & PAD_CROSS) {
+      txtWrap = !txtWrap;
+      if (!hasExt(name, ".csv")) txtWrapPref = txtWrap;
+      pos.sub = 0;
+      hcol = 0;
+      dirty = true;
+    }
+    if (k & PAD_L3) { txtBars = !txtBars; vis = txtBars ? 17 : 20; dirty = true; }
+    if (k & PAD_TRIANGLE) { txtTheme = (txtTheme + 1) % 3; dirty = true; }
+    const int side = repeatStep(rh, txtWrap ? 0 : heldHorizontal(48), 250, 80);
+    if (side) {
+      const int old = hcol;
+      if (side < 0) hcol = max(0, hcol - 8);
+      else hcol = max(hcol, min(hcol + 8, longest - TXT_COLS));
+      if (hcol != old) dirty = true;
+    }
+    if (pos.line != before.line || pos.sub != before.sub) dirty = true;
+
+    if (dirty) {
+      txtEnsure(d, pos.line + vis + 2);
+      // after a mode change do not leave empty rows below the last line
+      if (txtAvail(d))
+        while (txtBelow(d, pos, vis) < vis && txtUp(d, pos)) {}
+      longest = txtRender(d, pos, hcol, name);
+      dirty = false;
+      drawnAt = millis();
+    } else if (!d.done && !vd) {
+      txtIndexStep(d);                                // finish the index while idle
+      if (d.done || millis() - drawnAt > 700) dirty = true;
+      delay(1);
+    } else {
+      delay(5);
+    }
+  }
+
+  if (open) {                        // cancelled while opening: keep the old mark
+    for (size_t i = 0; i < bookmarks.size(); i++)
+      if (bookmarks[i].path == path) { bookmarks.erase(bookmarks.begin() + i); break; }
+    if (pos.line) {
+      bookmarks.push_back({path, pos.line});
+      if (bookmarks.size() > TXT_MARKS) bookmarks.erase(bookmarks.begin());
+    }
+  }
+  heap_caps_free(d.off);
+  ::close(d.fd);
+}
+
 // ----------------------------------------------------------------- browser
-enum EntryType { E_UP, E_DIR, E_FILE, E_DRIVE };
-struct Entry { std::string name; uint8_t type; };
 
 static std::string cwd;              // "" = virtual ROOT
 static std::vector<Entry> entries;
 static int sel = 0;
+static SortKey sortKey = S_NAME;
+static bool sortDesc = false;
+static bool timesLoaded = false;     // mtime read for the current folder
+static bool listCut = false;         // folder holds more than MAX_ENTRIES
+static const char *footNote = nullptr;
 
-static bool playable(const char *n) { return kindOf(n) != K_NONE; }
+// Media only: decides where the player opens at boot.
+static bool playable(const char *n) {
+  const FileKind k = kindOf(n);
+  return k == K_AV || k == K_IMG;
+}
 
 static bool hasPlayable(const std::string &dir) {
   DIR *d = opendir(dir.c_str());
@@ -1429,8 +1835,50 @@ static std::string playableDir(Drive d) {
 
 static void loadRoot() {
   cwd = "";
-  entries = {{"[SD]", E_DRIVE}, {"[USB]", E_DRIVE}};
+  entries = {{"[SD]", E_DRIVE, 0}, {"[USB]", E_DRIVE, 0}};
   sel = 0;
+}
+
+// stat() searches the folder for each name, so this is done only for date sort.
+static void loadTimes() {
+  if (timesLoaded) return;
+  if (entries.size() > 60) message("Reading dates...");
+  for (size_t i = 0; i < entries.size(); i++) {
+    Entry &e = entries[i];
+    struct stat st;
+    if (e.type != E_UP && stat((cwd + "/" + e.name).c_str(), &st) == 0)
+      e.mtime = (uint32_t)st.st_mtime;
+    if (i % 8 == 7) { pollInput(); delay(1); }       // boot combo stays live
+  }
+  timesLoaded = true;
+}
+
+static const char *extOf(const Entry &e) {
+  const char *dot = e.type == E_FILE ? strrchr(e.name.c_str(), '.') : nullptr;
+  return dot ? dot + 1 : "";
+}
+
+// Folders stay above files and ".." stays first in every mode.
+static void sortEntries() {
+  if (cwd.empty() || entries.size() < 3) return;
+  if (sortKey == S_DATE) loadTimes();
+  std::sort(entries.begin() + 1, entries.end(), [](const Entry &a, const Entry &b) {
+    if (a.type != b.type) return a.type < b.type;
+    int c = 0;
+    if (sortKey == S_DATE) c = a.mtime < b.mtime ? -1 : a.mtime > b.mtime;
+    else if (sortKey == S_TYPE) c = strcasecmp(extOf(a), extOf(b));
+    if (c) return sortDesc ? c > 0 : c < 0;
+    c = strcasecmp(a.name.c_str(), b.name.c_str());
+    return sortKey == S_NAME && sortDesc ? c > 0 : c < 0;    // ties: A to Z
+  });
+}
+
+static void resort() {
+  if (cwd.empty() || entries.empty()) return;
+  const std::string keep = entries[sel].name;
+  sortEntries();
+  for (size_t i = 0; i < entries.size(); i++)
+    if (entries[i].name == keep) sel = i;
 }
 
 static bool loadDir(const std::string &dir) {
@@ -1438,20 +1886,20 @@ static bool loadDir(const std::string &dir) {
   if (!d) return false;
   cwd = dir;
   entries.clear();
-  entries.push_back({"..", E_UP});
-  while (entries.size() < MAX_ENTRIES) {
+  timesLoaded = listCut = false;
+  entries.push_back({"..", E_UP, 0});
+  for (;;) {
     dirent *e = readdir(d);
     if (!e) break;
     const char *n = e->d_name;
     if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
-    if (e->d_type == DT_DIR) entries.push_back({n, E_DIR});
-    else if (playable(n)) entries.push_back({n, E_FILE});
+    const bool isDir = e->d_type == DT_DIR;
+    if (!isDir && kindOf(n) == K_NONE) continue;
+    if (entries.size() >= MAX_ENTRIES) { listCut = true; break; }
+    entries.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0});
   }
   closedir(d);
-  std::sort(entries.begin() + 1, entries.end(), [](const Entry &a, const Entry &b) {
-    if (a.type != b.type) return a.type < b.type;      // folders first
-    return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-  });
+  sortEntries();
   sel = entries.size() > 1 ? 1 : 0;
   return true;
 }
@@ -1466,7 +1914,12 @@ static void drawHeader() {
   if (path.size() > 26) path = "~" + path.substr(path.size() - 25);
   char line[54], vol[10];
   volumeText(vol, sizeof(vol));
-  snprintf(line, sizeof(line), "%-4s %-26s %s BL%3d%%", src, path.c_str(), vol,
+  char sort[8] = "";
+  if (!cwd.empty()) {
+    static const char *const keys[] = {"NAME", "DATE", "TYPE"};
+    snprintf(sort, sizeof(sort), "%s%c", keys[sortKey], sortDesc ? 'v' : '^');
+  }
+  snprintf(line, sizeof(line), "%-4s %-26s %-5s %s BL%3d%%", src, path.c_str(), sort, vol,
            brightShown());
   gfx->fillRect(0, 0, 320, 24, C_NAVY);
   gfx->setTextSize(1);
@@ -1503,6 +1956,7 @@ static void drawRow(int i) {
   int y = LIST_Y + row * ROW_H;
   uint16_t fg = e.type == E_DIR || e.type == E_UP ? C_YELLOW : C_WHITE;
   if (e.type == E_FILE && kindOf(e.name.c_str()) == K_IMG) fg = C_CYAN;
+  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_TXT) fg = C_PINK;
   uint16_t bg = C_BLACK;
   uint16_t badgeFg = C_GREEN;
   if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
@@ -1519,26 +1973,37 @@ static void drawRow(int i) {
   }
 }
 
+static void drawFooter() {
+  gfx->fillRect(0, 227, 320, 13, C_BLACK);
+  gfx->setTextSize(1);
+  gfx->setTextColor(footNote ? C_YELLOW : C_GRAY);
+  gfx->setCursor(4, 230);
+  gfx->print(footNote ? footNote : cwd.empty() ? "X open   L2/R2 light"
+                                              : "X open  O up  TRI sort  SEL order");
+  if (!cwd.empty()) {
+    char at[16];
+    snprintf(at, sizeof(at), "%d/%d%s", sel, (int)entries.size() - 1, listCut ? "+" : "");
+    gfx->setTextColor(C_GRAY);
+    gfx->setCursor(316 - (int)strlen(at) * 6, 230);
+    gfx->print(at);
+  }
+}
+
 static void drawBrowser() {
   gfx->fillScreen(C_BLACK);
   drawHeader();
   int first = (sel / ROWS) * ROWS;
   for (int i = first; i < first + ROWS; i++) drawRow(i);
-  const char *status = nullptr;
+  footNote = nullptr;
   if (cwd.empty()) {
     if (!storageMounted(DRIVE_SD) && !storageMounted(DRIVE_USB))
-      status = "No SD or USB drive found";
+      footNote = "No SD or USB drive found";
     else if (playableDir(DRIVE_SD).empty() && playableDir(DRIVE_USB).empty())
-      status = "No media in /videos or /";
+      footNote = "No media in /videos or /";
   } else if (entries.size() <= 1) {
-    status = "No folders or media here";
+    footNote = "No folders or files here";
   }
-  if (status) {
-    gfx->setTextSize(1);
-    gfx->setTextColor(C_YELLOW);
-    gfx->setCursor(4, 228);
-    gfx->print(status);
-  }
+  drawFooter();
 }
 
 // Open straight into the only drive that has something to play.
@@ -1622,7 +2087,15 @@ static void openSelected() {
   if (entries.empty()) return;
   const Entry e = entries[sel];
   if (e.type == E_UP) { goUp(); return; }
-  if (e.type == E_FILE) { playFrom(sel); return; }
+  if (e.type == E_FILE) {
+    if (kindOf(e.name.c_str()) == K_TXT) {
+      viewText(cwd + "/" + e.name, e.name.c_str());
+      drawBrowser();                   // same folder, same row
+    } else {
+      playFrom(sel);
+    }
+    return;
+  }
 
   std::string dir;
   if (e.type == E_DRIVE) {
@@ -1704,13 +2177,23 @@ void loop() {
     drawBrowser();
   }
 
-  uint16_t k = pollInput();
+  static Repeat scroll = {0, 0};
+  uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN);
+  const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
+  if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
   if (!k) { delay(5); return; }
   autoPick = false;
 
   const int n = entries.size(), old = sel;
   if (k & (PAD_CROSS | PAD_START)) { openSelected(); return; }
-  if (k & (PAD_CIRCLE | PAD_TRIANGLE)) { goUp(); return; }
+  if (k & (PAD_CIRCLE | PAD_SQUARE)) { goUp(); return; }
+  if ((k & (PAD_TRIANGLE | PAD_SELECT)) && !cwd.empty()) {
+    if (k & PAD_TRIANGLE) sortKey = (SortKey)((sortKey + 1) % 3);
+    else sortDesc = !sortDesc;
+    resort();
+    drawBrowser();
+    return;
+  }
   if (n) {
     if (k & PAD_UP)   sel = (sel + n - 1) % n;
     if (k & PAD_DOWN) sel = (sel + 1) % n;
@@ -1720,6 +2203,6 @@ void loop() {
   if (k & (PAD_R2 | PAD_L2)) { adjustBrightness(k); drawHeader(); }
   if (sel != old) {
     if (sel / ROWS != old / ROWS) drawBrowser();
-    else { drawRow(old); drawRow(sel); }
+    else { drawRow(old); drawRow(sel); drawFooter(); }
   }
 }
