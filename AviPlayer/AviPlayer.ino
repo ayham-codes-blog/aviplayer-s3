@@ -6,8 +6,9 @@
 // Core 1: loop() = browser, controller, JPEG decode + A/V sync, WAV reading,
 //         image viewer, comics, text reader
 //
-// The SD and USB drives are only ever read. Reading positions are kept in the
-// "aviresume" namespace of the on-flash "nvs_apps" partition.
+// Players and readers only ever read the drives. Copy, move, delete and new
+// folder run only from the browser menu (see Storage.cpp). Reading positions
+// are kept in the "aviresume" namespace of the on-flash "nvs_apps" partition.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <dirent.h>
@@ -50,6 +51,9 @@
 #include "Storage.h"
 #include "Font6x12.h"
 #include "FontArabic.h"
+
+// copy / delete walk folders recursively: the default 8 KB is too tight
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
@@ -186,6 +190,8 @@ struct TextDoc {
   HtmlStrip html;
 };
 struct TextPos { uint32_t line; int sub; };          // sub = wrapped row
+struct Clip { std::vector<std::string> paths; bool move; Drive drive; uint32_t gen; };
+struct Space { bool valid; uint32_t gen; uint64_t total, freeBytes; };
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
 static uint8_t *ioBuf, *audioStore;
@@ -319,6 +325,30 @@ static const ResumeEntry *ringFind(uint64_t key) {
   return nullptr;
 }
 
+static bool ringDirty = false;       // changed by a file action, not yet saved
+
+static void ringSave() {
+  ringDirty = false;
+  if (ringStored && nvs_set_blob(ringNvs, "ring", &ring, sizeof(ring)) == ESP_OK)
+    nvs_commit(ringNvs);
+}
+
+// A file was moved (the position follows it) or removed (`to` is null).
+static void ringMoved(const char *from, const char *to, uint32_t size) {
+  const uint64_t key = resumeKey(from, size);
+  for (uint32_t i = 0; i < ring.count; i++) {
+    if (ring.e[i].key != key) continue;
+    if (to) {
+      ring.e[i].key = resumeKey(to, size);
+    } else {
+      memmove(&ring.e[i], &ring.e[i + 1], (ring.count - i - 1) * sizeof(ResumeEntry));
+      memset(&ring.e[--ring.count], 0, sizeof(ResumeEntry));
+    }
+    ringDirty = true;
+    return;
+  }
+}
+
 // An entry with no position is removed. Otherwise it moves to the front.
 static void ringPut(const ResumeEntry &n) {
   const bool keep = n.elapsedSec || n.lineIndex || n.pageIndex;
@@ -338,8 +368,7 @@ static void ringPut(const ResumeEntry &n) {
     ring.count = move + 1;
   }
   memset(&ring.e[ring.count], 0, (RESUME_SLOTS - ring.count) * sizeof(ResumeEntry));
-  if (ringStored && nvs_set_blob(ringNvs, "ring", &ring, sizeof(ring)) == ESP_OK)
-    nvs_commit(ringNvs);
+  ringSave();
 }
 
 // Saves what is open. Safe to call twice.
@@ -363,7 +392,12 @@ static void saveLive() {
 }
 
 // ------------------------------------------------------------------- input
+static bool writing = false;         // a file action is running
+static bool menuWanted = false;      // boot menu asked for while writing
+static bool startTapped = false;     // Start pressed and released on its own
+
 static void backToMenu() {
+  if (writing) { menuWanted = true; return; }        // finish safely first
   const esp_partition_t *p = esp_partition_find_first(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
   if (!p) p = esp_partition_find_first(
@@ -398,6 +432,12 @@ static uint16_t pollInput() {
   uint16_t pressed = held & ~prev;
   uint16_t released = prev & ~held;
   prev = held;
+
+  // For the browser: Start counts on release, and only if nothing joined it.
+  static bool startClean = false;
+  if (pressed & PAD_START) startClean = true;
+  if ((held & PAD_START) && (held & ~PAD_START)) startClean = false;
+  if ((released & PAD_START) && startClean) startTapped = true;
 
   // Select counts as a tap on release, and only if nothing joined it.
   static bool selectClean = false;
@@ -1063,7 +1103,9 @@ static off_t wavDataStart(int fd) {
   while (lseek(fd, at, SEEK_SET) >= 0 && ::read(fd, h, 8) == 8) {
     if (!memcmp(h, "data", 4)) return at + 8;
     uint32_t size = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
-    at += 8 + size + (size & 1);
+    const uint64_t next = (uint64_t)at + 8 + size + (size & 1);
+    if (next > INT32_MAX) break;       // damaged size: would wrap and loop
+    at = next;
   }
   return -1;
 }
@@ -1352,11 +1394,15 @@ static bool loadJpeg(ByteSrc &in, const char **err) {
 // images are decimated by an integer factor so the result fits IMG_MAX_PIXELS.
 static bool loadBmp(ByteSrc &src, const char **err) {
   src.pos = 0;
-  uint8_t h[66];
+  uint8_t h[66] = {};
   uint8_t *row = nullptr;
   bool ok = false;
   do {
-    if (!srcRead(src, h, sizeof(h)) || h[0] != 'B' || h[1] != 'M') { *err = "Not a BMP"; break; }
+    const size_t head = min((size_t)src.len, sizeof(h));     // tiny files are legal
+    if (head < 54 || !srcRead(src, h, head) || h[0] != 'B' || h[1] != 'M') {
+      *err = "Not a BMP";
+      break;
+    }
     const uint32_t dataOff = rd32(h + 10), dib = rd32(h + 14);
     const int32_t w = (int32_t)rd32(h + 18), hh = (int32_t)rd32(h + 22);
     const uint16_t bpp = rd16(h + 28);
@@ -1532,6 +1578,13 @@ static void switchPanelSetup() {
 
 static bool imgInfo = false;           // L3 strip of the comic being read
 
+static int zoomStep(int zoom, int dir) {
+  static const int levels[] = {1, 2, 3, 4, 6, 8};
+  int i = 0;
+  while (i < 5 && levels[i] < zoom) i++;
+  return levels[constrain(i + dir, 0, 5)];
+}
+
 // Zoom and pan loop for the decoded picture. pages > 0 means a comic page:
 // R1 / L1 then stop at the first and last page. Frees the picture on return.
 // PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring one.
@@ -1554,8 +1607,12 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
       continue;
     }
     if (k & PAD_L3) { info = !info; dirty = true; }
-    if ((k & (PAD_CROSS | PAD_R2)) && v.zoom < 4) { v.zoom++; dirty = true; }
-    if ((k & PAD_L2) && v.zoom > 1) { v.zoom--; dirty = true; }
+    const int dz = k & (PAD_CROSS | PAD_R2) ? 1 : k & PAD_L2 ? -1 : 0;
+    if (dz && zoomStep(v.zoom, dz) != v.zoom) {
+      v.zoom = zoomStep(v.zoom, dz);   // the centre stays where it is
+      clampView(v);
+      dirty = true;
+    }
 
     if (v.zoom > 1 && millis() - lastPan >= 16) {
       lastPan = millis();
@@ -1568,7 +1625,9 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
       if (abs((int)padSY) > 28) dy += padSY / 110.0f;
       if (dx != 0 || dy != 0) {
         const ImgView before = v;
-        const float step = 14.0f / (imgFit() * v.zoom);    // 14 screen px per frame
+        // screen px per frame: 14 up to 4x, then finer (9 at 6x, 7 at 8x)
+        const float speed = v.zoom <= 4 ? 14.0f : 56.0f / v.zoom;
+        const float step = speed / (imgFit() * v.zoom);
         v.cx += dx * step;
         v.cy += dy * step;
         clampView(v);
@@ -2519,6 +2578,42 @@ static bool sortDesc = false;
 static bool timesLoaded = false;     // mtime read for the current folder
 static bool listCut = false;         // folder holds more than MAX_ENTRIES
 static const char *footNote = nullptr;
+static uint32_t cwdGen = 0;          // mount the listing belongs to
+static std::vector<std::string> marks;   // full paths, all on one drive
+static Clip clip;
+static Space space[2];
+
+static Drive driveOfPath(const std::string &p) {
+  return p.rfind("/usb", 0) == 0 ? DRIVE_USB : DRIVE_SD;
+}
+
+static int markIndex(const std::string &path) {
+  for (size_t i = 0; i < marks.size(); i++)
+    if (marks[i] == path) return i;
+  return -1;
+}
+
+// left behind if power failed during a copy: listed so it can be deleted
+static bool leftover(const char *n) {
+  return (!strncmp(n, "~copy", 5) || !strncmp(n, "~old", 4)) && hasExt(n, ".tmp");
+}
+
+static void sizeText(char *out, size_t cap, uint64_t b) {
+  if (b < 1024) snprintf(out, cap, "%uB", (unsigned)b);
+  else if (b < 1048576ULL) snprintf(out, cap, "%.1fKB", b / 1024.0);
+  else if (b < 1073741824ULL) snprintf(out, cap, "%.1fMB", b / 1048576.0);
+  else snprintf(out, cap, "%.1fGB", b / 1073741824.0);
+}
+
+// Cached: asked again only after a new mount or a write.
+static const Space &spaceOf(Drive d) {
+  Space &s = space[d];
+  if (!s.valid || s.gen != storageGeneration(d)) {
+    s.gen = storageGeneration(d);
+    s.valid = storageSpace(d, s.total, s.freeBytes);
+  }
+  return s;
+}
 
 // Media only: decides where the player opens at boot.
 static bool playable(const char *n) {
@@ -2550,6 +2645,7 @@ static std::string playableDir(Drive d) {
 
 static void loadRoot() {
   cwd = "";
+  marks.clear();                     // marks do not survive leaving a drive
   entries = {{"[SD]", E_DRIVE, 0, 0, false}, {"[USB]", E_DRIVE, 0, 0, false}};
   sel = 0;
 }
@@ -2602,7 +2698,9 @@ static void resort() {
 static bool loadDir(const std::string &dir) {
   DIR *d = opendir(dir.c_str());
   if (!d) return false;
+  if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
   cwd = dir;
+  cwdGen = storageGeneration(driveOfPath(dir));
   entries.clear();
   timesLoaded = listCut = false;
   entries.push_back({"..", E_UP, 0, 0, false});
@@ -2612,7 +2710,7 @@ static bool loadDir(const std::string &dir) {
     const char *n = e->d_name;
     if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
     const bool isDir = e->d_type == DT_DIR;
-    if (!isDir && kindOf(n) == K_NONE) continue;
+    if (!isDir && kindOf(n) == K_NONE && !leftover(n)) continue;
     if (entries.size() >= MAX_ENTRIES) { listCut = true; break; }
     entries.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
   }
@@ -2637,7 +2735,15 @@ static void drawHeader() {
     static const char *const keys[] = {"NAME", "DATE", "TYPE"};
     snprintf(sort, sizeof(sort), "%s%c", keys[sortKey], sortDesc ? 'v' : '^');
   }
-  snprintf(line, sizeof(line), "%-4s %-26s %-5s %s BL%3d%%", src, path.c_str(), sort, vol,
+  char where[40];
+  if (marks.empty()) {
+    snprintf(where, sizeof(where), "%-26.26s", path.c_str());
+  } else {
+    if (path.size() > 16) path = "~" + path.substr(path.size() - 15);
+    snprintf(where, sizeof(where), "%-16.16s %4u sel", path.c_str(), (unsigned)marks.size());
+    where[26] = 0;
+  }
+  snprintf(line, sizeof(line), "%-4s %-26s %-5s %s BL%3d%%", src, where, sort, vol,
            brightShown());
   gfx->fillRect(0, 0, 320, 24, C_NAVY);
   gfx->setTextSize(1);
@@ -2653,8 +2759,17 @@ static void drawRow(int i) {
   std::string label = e.name;
   if (e.type == E_DIR) label += "/";
   if (e.type == E_DRIVE) {
-    label += i == 0 ? "   " : "  ";
-    label += storageMounted((Drive)i) ? "mounted" : "not mounted";
+    label += i == 0 ? "  " : " ";
+    if (!storageMounted((Drive)i)) {
+      label += "not mounted";
+    } else if (spaceOf((Drive)i).valid) {
+      char a[12], b[12];
+      sizeText(a, sizeof(a), space[i].freeBytes);
+      sizeText(b, sizeof(b), space[i].total);
+      label += std::string(a) + "/" + b;           // free / total
+    } else {
+      label += "mounted";
+    }
   }
 
   // From the resume ring: time left, book line or comic page.
@@ -2689,7 +2804,10 @@ static void drawRow(int i) {
   uint16_t bg = C_BLACK;
   uint16_t badgeFg = C_GREEN;
   if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
+  const bool marked = !marks.empty() && markIndex(cwd + "/" + e.name) >= 0;
+  if (marked) fg = i == sel ? C_DKGRN : C_GREEN;
   gfx->fillRect(0, y, 320, ROW_H, bg);
+  if (marked) gfx->fillRect(0, y + 1, 3, ROW_H - 2, fg);
   gfx->setTextSize(2);
   gfx->setTextColor(fg);
   gfx->setCursor(4, y + 1);
@@ -2707,7 +2825,7 @@ static void drawFooter() {
   gfx->setTextSize(1);
   gfx->setTextColor(footNote ? C_YELLOW : C_GRAY);
   gfx->setCursor(4, 230);
-  gfx->print(footNote ? footNote : cwd.empty() ? "X open   L2/R2 light" : "");
+  gfx->print(footNote ? footNote : cwd.empty() ? "X open   L2/R2 light" : "L3 mark  START menu");
   if (!cwd.empty()) {
     char at[16];
     snprintf(at, sizeof(at), "%d/%d%s", sel, (int)entries.size() - 1, listCut ? "+" : "");
@@ -2817,6 +2935,7 @@ static void openSelected() {
   if (e.type == E_UP) { goUp(); return; }
   if (e.type == E_FILE) {
     const FileKind kind = kindOf(e.name.c_str());
+    if (kind == K_NONE) return;        // a leftover temporary file
     if (kind == K_TXT || kind == K_CBZ) {
       if (kind == K_TXT) viewText(cwd + "/" + e.name, e.name.c_str());
       else viewComic(cwd + "/" + e.name, e.name.c_str());
@@ -2846,6 +2965,438 @@ static void openSelected() {
     dir = cwd + "/" + e.name;
   }
   if (!loadDir(dir)) { message("Cannot read folder"); waitMs(1500); }
+  drawBrowser();
+}
+
+// ------------------------------------------------------------ file actions
+// Forgets marks, clipboard and listing that belong to a drive that was pulled
+// or swapped. Returns true if the screen has to be redrawn.
+static bool stale(Drive d, uint32_t gen) {
+  return !storageMounted(d) || storageGeneration(d) != gen;
+}
+
+static bool dropStale() {
+  if (!clip.paths.empty() && stale(clip.drive, clip.gen)) clip.paths.clear();
+  if (cwd.empty() || !stale(driveOfPath(cwd), cwdGen)) return false;
+  loadRoot();
+  return true;
+}
+
+static void toggleMark() {
+  if (cwd.empty() || entries.empty() || entries[sel].type == E_UP) return;
+  const std::string path = cwd + "/" + entries[sel].name;
+  const int i = markIndex(path);
+  if (i >= 0) marks.erase(marks.begin() + i);
+  else marks.push_back(path);
+  drawHeader();
+  drawRow(sel);
+}
+
+// A boxed list. Returns the chosen row, or -1 for Circle / Square.
+// `all` (may be null) is a Triangle toggle: "do the same for the rest".
+static int popup(const char *title, const char *note, const char *const *items, int n,
+                 bool *all) {
+  const int h = 40 + n * 18 + (all ? 12 : 0), y = (SCR_H - h) / 2;
+  gfx->fillRect(12, y, 296, h, C_NAVY);
+  gfx->drawRect(12, y, 296, h, C_WHITE);
+  gfx->setTextSize(2);
+  gfx->setTextColor(C_YELLOW);
+  gfx->setCursor(20, y + 6);
+  gfx->printf("%.23s", title);
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_CYAN);
+  gfx->setCursor(20, y + 26);
+  gfx->printf("%.46s", note);
+  int at = 0;
+  bool dirty = true;
+  Repeat r = {0, 0};
+  r.last = heldVertical(64);         // a held direction does not move at once
+  r.next = millis() + 350;
+  for (;;) {
+    if (dirty) {
+      gfx->setTextSize(2);
+      for (int i = 0; i < n; i++) {
+        const int iy = y + 38 + i * 18;
+        gfx->fillRect(16, iy, 288, 18, i == at ? C_WHITE : C_NAVY);
+        gfx->setTextColor(i == at ? C_BLACK : C_WHITE);
+        gfx->setCursor(22, iy + 1);
+        gfx->print(items[i]);
+      }
+      if (all) {
+        gfx->fillRect(16, y + h - 12, 288, 10, C_NAVY);
+        gfx->setTextSize(1);
+        gfx->setTextColor(C_CYAN);
+        gfx->setCursor(20, y + h - 11);
+        gfx->printf("Triangle: apply to all remaining [%c]", *all ? 'X' : ' ');
+      }
+      dirty = false;
+    }
+    const uint16_t k = pollInput();
+    if (k & (PAD_CIRCLE | PAD_SQUARE)) return -1;
+    if (k & PAD_CROSS) return at;
+    if (all && (k & PAD_TRIANGLE)) { *all = !*all; dirty = true; }
+    const int step = repeatStep(r, heldVertical(64), 350, 120);
+    if (step) { at = (at + step + n) % n; dirty = true; }
+    delay(5);
+  }
+}
+
+// Error or result banner; stays until a button is pressed.
+static void banner(uint16_t color, const char *a, const char *b) {
+  gfx->fillRect(0, 70, SCR_W, 100, color);
+  gfx->setTextColor(C_WHITE);
+  gfx->setTextSize(2);
+  gfx->setCursor(8, 82);  gfx->printf("%.25s", a);
+  gfx->setCursor(8, 112); gfx->printf("%.25s", b);
+  gfx->setTextSize(1);
+  gfx->setCursor(8, 154); gfx->print("Press X or O");
+  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
+}
+
+static const char *fsText(FsResult r) {
+  switch (r) {
+    case FS_SAME:      return "Source is this folder";
+    case FS_INTO_SELF: return "Folder into itself";
+    case FS_TYPE:      return "File/folder name clash";
+    case FS_LIMIT:     return "Path too long or deep";
+    case FS_NO_SPACE:  return "Not enough free space";
+    case FS_PROTECTED: return "Write protected";
+    case FS_GONE:      return "Drive was unplugged";
+    case FS_VERIFY:    return "Copy failed the check";
+    case FS_KEPT:      return "Copied; original kept";
+    case FS_CANCELLED: return "Cancelled";
+    default:           return "Read/write error";
+  }
+}
+
+static const char *jobTitle = "";
+static uint32_t jobDrawn = 0;
+static bool jobBytes = true;         // done / total are bytes, not items
+
+static void jobScreen(const char *title, bool bytes) {
+  jobTitle = title;
+  jobBytes = bytes;
+  jobDrawn = 0;
+  gfx->fillScreen(C_BLACK);
+  gfx->fillRect(0, 30, SCR_W, 34, 0xA000);
+  gfx->setTextSize(2);
+  gfx->setTextColor(C_WHITE);
+  gfx->setCursor(10, 39);
+  gfx->print(jobTitle);
+  gfx->setTextSize(1);
+  gfx->setCursor(10, 210);
+  gfx->print("Circle: cancel");
+}
+
+static bool jobTick(FsJob &job) {
+  if (pollInput() & PAD_CIRCLE) return false;
+  if (menuWanted) return false;
+  if (!jobDrawn || millis() - jobDrawn > 250) {
+    jobDrawn = millis() | 1;
+    const unsigned pct = job.total ? (unsigned)(min(job.done, job.total) * 100 / job.total) : 0;
+    gfx->fillRect(0, 80, SCR_W, 100, C_BLACK);
+    gfx->setTextSize(2);
+    gfx->setTextColor(C_WHITE);
+    gfx->setCursor(10, 86);
+    gfx->printf("%.25s", job.name.c_str());
+    gfx->setCursor(10, 116);
+    gfx->printf("%u%%", pct);
+    gfx->setCursor(10, 144);
+    char a[12], b[12];
+    if (jobBytes) {
+      sizeText(a, sizeof(a), job.done);
+      sizeText(b, sizeof(b), job.total);
+      gfx->printf("%s / %s", a, b);
+    } else {
+      gfx->printf("%u / %u items", (unsigned)job.done, (unsigned)job.total);
+    }
+    gfx->drawRect(10, 170, 300, 8, C_GRAY);
+    gfx->fillRect(11, 171, 298 * pct / 100, 6, C_GREEN);
+  }
+  delay(1);
+  return true;
+}
+
+static bool keepMeasuring() {
+  static uint32_t n = 0;
+  if (++n % 8 == 0) delay(1);
+  return !(pollInput() & (PAD_CIRCLE | PAD_SQUARE));
+}
+
+// The marked items, or the highlighted one. Items inside a marked folder are
+// left out, so nothing is handled twice.
+static std::vector<std::string> targets() {
+  std::vector<std::string> all = marks, out;
+  if (all.empty() && !cwd.empty() && !entries.empty() && entries[sel].type != E_UP)
+    all.push_back(cwd + "/" + entries[sel].name);
+  for (const std::string &p : all) {
+    bool inside = false;
+    for (const std::string &q : all)
+      inside |= p.size() > q.size() && p[q.size()] == '/' && p.compare(0, q.size(), q) == 0;
+    if (!inside) out.push_back(p);
+  }
+  return out;
+}
+
+static const char *leafOf(const std::string &p) { return p.c_str() + p.rfind('/') + 1; }
+
+// Re-reads the folder (or the nearest one that still exists) after a change.
+static void refresh(const std::string &select) {
+  const int old = sel;
+  const Drive d = driveOfPath(cwd);
+  std::string dir = cwd;
+  space[DRIVE_SD].valid = space[DRIVE_USB].valid = false;
+  marks.clear();
+  if (stale(d, cwdGen)) { loadRoot(); return; }
+  while (!loadDir(dir)) {
+    const size_t slash = dir.rfind('/');
+    if (slash == 0) { loadRoot(); return; }
+    dir.resize(slash);
+  }
+  sel = min(old, (int)entries.size() - 1);
+  for (size_t i = 0; i < entries.size(); i++)
+    if (entries[i].name == select) sel = i;
+}
+
+static void beginWrite() { writing = true; menuWanted = false; }
+
+static void endWrite() {
+  if (ringDirty) ringSave();
+  writing = false;
+  if (menuWanted) { menuWanted = false; backToMenu(); }
+}
+
+// Drops clipboard entries whose source no longer exists (moved or deleted).
+static void pruneClip() {
+  struct stat st;
+  std::vector<std::string> left;
+  for (const std::string &p : clip.paths)
+    if (stat(p.c_str(), &st) == 0) left.push_back(p);
+  clip.paths = left;
+}
+
+static void pasteClip() {
+  const std::string dst = cwd;
+  const bool move = clip.move;
+  if (stale(clip.drive, clip.gen)) {
+    banner(0xA000, "Paste failed", "Source drive changed");
+    clip.paths.clear();
+    return;
+  }
+  const Drive to = driveOfPath(dst);
+  message("Checking...", "O: cancel");
+  FsStats need = {};
+  for (const std::string &p : clip.paths) {
+    const FsResult r = fsMeasure(p, need, keepMeasuring);
+    if (r == FS_CANCELLED) return;
+    if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
+  }
+  if (!move || clip.drive != to) {             // a rename needs no room
+    uint64_t total = 0, avail = 0;
+    if (!storageSpace(to, total, avail)) { banner(0xA000, "Paste failed", "Cannot read drive"); return; }
+    if (need.needed > avail) {
+      char a[12], b[12], line[40];
+      sizeText(a, sizeof(a), need.needed);
+      sizeText(b, sizeof(b), avail);
+      snprintf(line, sizeof(line), "need %s, free %s", a, b);
+      banner(0xA000, "Not enough free space", line);
+      return;
+    }
+  }
+
+  FsJob job = {ioBuf, IO_BUF_SZ, 0, need.bytes, 0, "", jobTick, ringMoved};
+  const char *title = "WRITING - DO NOT UNPLUG";
+  FsClash same = CLASH_ASK;            // chosen "for all remaining"
+  FsResult r = FS_OK;
+  std::string failed;
+  beginWrite();
+  jobScreen(title, true);
+  for (const std::string &p : clip.paths) {
+    r = fsPaste(p, dst, move, same, job);
+    if (r == FS_EXISTS) {
+      static const char *const opts[] = {"Auto-rename", "Skip", "Overwrite / merge", "Cancel all"};
+      static const FsClash act[] = {CLASH_RENAME, CLASH_SKIP, CLASH_OVERWRITE};
+      bool all = false;
+      const int c = popup("Name already exists", leafOf(p), opts, 4, &all);
+      if (c < 0 || c == 3) {
+        r = FS_CANCELLED;
+      } else {
+        if (all) same = act[c];
+        jobScreen(title, true);
+        r = fsPaste(p, dst, move, act[c], job);
+      }
+    }
+    if (r != FS_OK) { failed = leafOf(p); break; }
+    if (ringDirty) ringSave();
+  }
+  writing = false;                     // nothing is open any more
+  if (menuWanted) {}                   // leaving for the boot menu: no banner
+  else if (r != FS_OK) banner(0xA000, fsText(r), failed.c_str());
+  else if (job.skipped) banner(C_NAVY, "Done", "Some items skipped");
+  if (move) pruneClip();               // keep only what is still to be moved
+  refresh("");
+  endWrite();
+}
+
+static void deleteItems(const std::vector<std::string> &items) {
+  message("Checking...", "O: cancel");
+  FsStats s = {};
+  for (const std::string &p : items) {
+    const FsResult r = fsMeasure(p, s, keepMeasuring);
+    if (r == FS_CANCELLED) return;
+    if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
+  }
+  char title[32], note[64];
+  snprintf(title, sizeof(title), "Delete %u file%s?", (unsigned)s.files, s.files == 1 ? "" : "s");
+  if (items.size() == 1)
+    snprintf(note, sizeof(note), "%.30s (%u folders)", leafOf(items[0]), (unsigned)s.dirs);
+  else
+    snprintf(note, sizeof(note), "%u items, %u folders, hidden files too",
+             (unsigned)items.size(), (unsigned)s.dirs);
+  static const char *const opts[] = {"Cancel", "Confirm Delete"};
+  if (popup(title, note, opts, 2, nullptr) != 1) return;
+
+  FsJob job = {nullptr, 0, 0, (uint64_t)s.files + s.dirs, 0, "", jobTick, ringMoved};
+  FsResult r = FS_OK;
+  beginWrite();
+  jobScreen("DELETING - DO NOT UNPLUG", false);
+  for (const std::string &p : items) {
+    r = fsDelete(p, job);
+    if (ringDirty) ringSave();
+    if (r != FS_OK) break;
+  }
+  writing = false;
+  if (r != FS_OK && !menuWanted) banner(0xA000, fsText(r), job.name.c_str());
+  pruneClip();
+  refresh("");
+  endWrite();
+}
+
+static void properties(const std::vector<std::string> &items) {
+  const bool root = cwd.empty();
+  const Drive d = root ? (Drive)sel : driveOfPath(cwd);
+  FsStats s = {};
+  struct stat st = {};
+  std::vector<std::string> list = items;
+  if (list.empty() && !root) list.push_back(cwd);      // ".." = this folder
+  message("Reading...", "O: cancel");
+  for (const std::string &p : list) {
+    const FsResult r = fsMeasure(p, s, keepMeasuring);
+    if (r == FS_CANCELLED) return;
+    if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
+  }
+  gfx->fillScreen(C_BLACK);
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_WHITE);
+  int y = 8;
+  auto line = [&](const char *text) {
+    gfx->setCursor(6, y);
+    gfx->print(text);
+    y += 12;
+  };
+  char buf[64], a[12], b[12];
+  if (list.size() == 1) {
+    const std::string &p = list[0];
+    const bool isDir = stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    line("Path:");
+    for (size_t i = 0; i < p.size() && i < 52 * 6; i += 52) {
+      snprintf(buf, sizeof(buf), "%.52s", p.c_str() + i);
+      line(buf);
+    }
+    const char *dot = strrchr(leafOf(p), '.');
+    snprintf(buf, sizeof(buf), "Type: %s %s", isDir ? "folder" : "file",
+             !isDir && dot ? dot + 1 : "");
+    line(buf);
+    time_t t = st.st_mtime;
+    struct tm tmv;
+    if (localtime_r(&t, &tmv) && tmv.tm_year > 80)
+      strftime(buf, sizeof(buf), "Modified: %Y-%m-%d %H:%M", &tmv);
+    else
+      snprintf(buf, sizeof(buf), "Modified: not set");
+    line(buf);
+  } else if (!list.empty()) {
+    snprintf(buf, sizeof(buf), "%u marked items", (unsigned)list.size());
+    line(buf);
+  }
+  if (!list.empty()) {
+    sizeText(a, sizeof(a), s.bytes);
+    snprintf(buf, sizeof(buf), "Size: %s", a);
+    line(buf);
+    const unsigned self = list.size() == 1 && S_ISDIR(st.st_mode) ? 1 : 0;
+    snprintf(buf, sizeof(buf), "Contains: %u files, %u folders", (unsigned)s.files,
+             (unsigned)s.dirs - self);
+    line(buf);
+  }
+  y += 8;
+  const Space &sp = spaceOf(d);
+  if (sp.valid) {
+    sizeText(a, sizeof(a), sp.freeBytes);
+    sizeText(b, sizeof(b), sp.total);
+    snprintf(buf, sizeof(buf), "%s drive: %s free of %s", d == DRIVE_SD ? "SD" : "USB", a, b);
+    line(buf);
+  } else {
+    line("Drive space: not available");
+  }
+  gfx->setCursor(6, 225);
+  gfx->print("X or O: back");
+  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
+}
+
+static void actionMenu() {
+  enum Act { A_COPY, A_MOVE, A_PASTE, A_NEW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL };
+  const char *items[9];
+  Act acts[9];
+  int n = 0;
+  auto add = [&](const char *text, Act a) { items[n] = text; acts[n++] = a; };
+  const std::vector<std::string> t = targets();
+  if (!t.empty()) {
+    add("Copy to clipboard", A_COPY);
+    add("Move to clipboard", A_MOVE);
+  }
+  if (!cwd.empty()) {
+    if (!clip.paths.empty()) add("Paste here", A_PASTE);
+    add("New folder", A_NEW);
+    if (entries.size() > 1) add("Select all", A_ALL);
+    if (!marks.empty()) add("Clear marks", A_CLEAR);
+  }
+  add("Properties / Info", A_INFO);
+  if (!t.empty()) add("Delete", A_DEL);
+  add("Cancel", A_CANCEL);
+
+  char note[64] = "";
+  if (!marks.empty()) snprintf(note, sizeof(note), "%u marked", (unsigned)marks.size());
+  else if (!t.empty()) snprintf(note, sizeof(note), "%.46s", leafOf(t[0]));
+  const int c = popup("Actions", note, items, n, nullptr);
+  switch (c < 0 ? A_CANCEL : acts[c]) {
+    case A_COPY:
+    case A_MOVE:
+      clip.paths = t;
+      clip.move = acts[c] == A_MOVE;
+      clip.drive = driveOfPath(cwd);
+      clip.gen = cwdGen;
+      marks.clear();
+      break;
+    case A_PASTE: pasteClip(); break;
+    case A_NEW: {
+      std::string made;
+      beginWrite();
+      const FsResult r = fsNewFolder(cwd, made);
+      writing = false;
+      if (r != FS_OK) banner(0xA000, "New folder failed", fsText(r));
+      refresh(made);
+      endWrite();
+      break;
+    }
+    case A_ALL:
+      marks.clear();
+      for (const Entry &e : entries)
+        if (e.type != E_UP) marks.push_back(cwd + "/" + e.name);
+      break;
+    case A_CLEAR: marks.clear(); break;
+    case A_INFO: properties(t); break;
+    case A_DEL: deleteItems(t); break;
+    default: break;
+  }
   drawBrowser();
 }
 
@@ -2905,7 +3456,8 @@ void setup() {
 }
 
 void loop() {
-  if (storagePoll()) {
+  const bool mountChange = storagePoll();
+  if (dropStale() || mountChange) {
     if (autoPick) startScreen();
     else if ((cwd.rfind("/usb", 0) == 0 && !storageMounted(DRIVE_USB)) ||
              (cwd.rfind("/sd", 0) == 0 && !storageMounted(DRIVE_SD))) loadRoot();
@@ -2913,14 +3465,17 @@ void loop() {
   }
 
   static Repeat scroll = {0, 0};
-  uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN);
+  uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN | PAD_START);
+  if (startTapped) { startTapped = false; k |= PAD_START; }
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
   if (!k) { delay(5); return; }
   autoPick = false;
 
   const int n = entries.size(), old = sel;
-  if (k & (PAD_CROSS | PAD_START)) { openSelected(); return; }
+  if (k & PAD_CROSS) { openSelected(); startTapped = false; return; }
+  if (k & PAD_START) { actionMenu(); startTapped = false; return; }
+  if (k & PAD_L3) { toggleMark(); return; }
   if (k & (PAD_CIRCLE | PAD_SQUARE)) { goUp(); return; }
   if ((k & (PAD_TRIANGLE | PAD_SELECT)) && !cwd.empty()) {
     if (k & PAD_TRIANGLE) sortKey = (SortKey)((sortKey + 1) % 3);
