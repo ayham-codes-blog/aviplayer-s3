@@ -392,6 +392,9 @@ static void saveLive() {
 static bool writing = false;         // a file action is running
 static bool menuWanted = false;      // boot menu asked for while writing
 static bool startTapped = false;     // Start pressed and released on its own
+static uint16_t padHeld = 0;         // raw buttons held at the last poll
+
+static void savePrefs();
 
 static void backToMenu() {
   if (writing) { menuWanted = true; return; }        // finish safely first
@@ -401,6 +404,7 @@ static void backToMenu() {
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "launcher");
   if (p && esp_ota_set_boot_partition(p) == ESP_OK) {
     saveLive();                      // leaving counts as Stop
+    savePrefs();
     esp_restart();                   // no drawing: display task may be busy
   }
 }
@@ -424,6 +428,7 @@ static uint16_t pollInput() {
   }
 
   uint16_t held = padRead();
+  padHeld = held;
   const uint16_t combo = PAD_START | PAD_SELECT | PAD_L1 | PAD_R1;
   if ((held & combo) == combo) backToMenu();
   uint16_t pressed = held & ~prev;
@@ -2579,6 +2584,42 @@ static uint32_t cwdGen = 0;          // mount the listing belongs to
 static std::vector<std::string> marks;   // full paths, all on one drive
 static Clip clip;
 static Space space[2];
+static bool showAllFiles = false;    // also list types that cannot be opened
+static uint32_t noteUntil = 0;       // a brief footer note expires then
+static uint32_t prefsSaved = 0;
+// hold-L3 paint select: per row, bit 0 = mark before the drag, bit 1 = mark now
+static std::vector<uint8_t> dragRows;
+static bool dragging = false, dragMark = false;
+static int dragAnchor = 0, dragLast = 0;
+
+// Volume, brightness and sort order survive a restart. Written only when
+// changed, from the idle browser or on the way to the boot menu.
+static uint32_t prefsPack() {
+  return (uint32_t)volumePct | ((uint32_t)backlight << 8) | ((uint32_t)sortKey << 16) |
+         ((uint32_t)sortDesc << 18);
+}
+
+static void savePrefs() {
+  const uint32_t p = prefsPack();
+  if (!ringStored || p == prefsSaved) return;
+  prefsSaved = p;                    // a failing flash is not retried in a loop
+  if (nvs_set_u32(ringNvs, "prefs", p) == ESP_OK) nvs_commit(ringNvs);
+}
+
+static void loadPrefs() {
+  uint32_t p = 0;
+  if (ringStored && nvs_get_u32(ringNvs, "prefs", &p) == ESP_OK) {
+    const int vol = p & 255, light = (p >> 8) & 255, key = (p >> 16) & 3;
+    if (vol <= VOL_MAX && light >= 16 && key <= S_TYPE) {
+      volumePct = vol;
+      backlight = light;
+      sortKey = (SortKey)key;
+      sortDesc = (p >> 18) & 1;
+      ledcWrite(TFT_BL, backlight);
+    }
+  }
+  prefsSaved = prefsPack();
+}
 
 static Drive driveOfPath(const std::string &p) {
   return p.rfind("/usb", 0) == 0 ? DRIVE_USB : DRIVE_SD;
@@ -2643,6 +2684,7 @@ static std::string playableDir(Drive d) {
 static void loadRoot() {
   cwd = "";
   marks.clear();                     // marks do not survive leaving a drive
+  dragging = false;
   entries = {{"[SD]", E_DRIVE, 0, 0, false}, {"[USB]", E_DRIVE, 0, 0, false}};
   sel = 0;
 }
@@ -2698,6 +2740,7 @@ static bool loadDir(const std::string &dir) {
   if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
   cwd = dir;
   cwdGen = storageGeneration(driveOfPath(dir));
+  dragging = false;                  // row numbers are about to change
   entries.clear();
   timesLoaded = listCut = false;
   entries.push_back({"..", E_UP, 0, 0, false});
@@ -2707,7 +2750,7 @@ static bool loadDir(const std::string &dir) {
     const char *n = e->d_name;
     if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
     const bool isDir = e->d_type == DT_DIR;
-    if (!isDir && kindOf(n) == K_NONE && !leftover(n)) continue;
+    if (!isDir && !showAllFiles && kindOf(n) == K_NONE && !leftover(n)) continue;
     if (entries.size() >= MAX_ENTRIES) { listCut = true; break; }
     entries.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
   }
@@ -2798,6 +2841,7 @@ static void drawRow(int i) {
   if (e.type == E_FILE && kindOf(e.name.c_str()) == K_IMG) fg = C_CYAN;
   if (e.type == E_FILE && kindOf(e.name.c_str()) == K_TXT) fg = C_PINK;
   if (e.type == E_FILE && kindOf(e.name.c_str()) == K_CBZ) fg = C_ORANGE;
+  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_NONE) fg = C_GRAY;
   uint16_t bg = C_BLACK;
   uint16_t badgeFg = C_GREEN;
   if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
@@ -2817,19 +2861,39 @@ static void drawRow(int i) {
   }
 }
 
+// Left: a note, else the full name of a long entry, else key hints.
+// Right: what is on the clipboard and the cursor position.
 static void drawFooter() {
   gfx->fillRect(0, 227, 320, 13, C_BLACK);
   gfx->setTextSize(1);
-  gfx->setTextColor(footNote ? C_YELLOW : C_GRAY);
-  gfx->setCursor(4, 230);
-  gfx->print(footNote ? footNote : cwd.empty() ? "X open   L2/R2 light" : "L3 mark  START menu");
-  if (!cwd.empty()) {
-    char at[16];
-    snprintf(at, sizeof(at), "%d/%d%s", sel, (int)entries.size() - 1, listCut ? "+" : "");
-    gfx->setTextColor(C_GRAY);
-    gfx->setCursor(316 - (int)strlen(at) * 6, 230);
-    gfx->print(at);
+  char right[40] = "";
+  int used = 0;
+  if (!clip.paths.empty())
+    used = snprintf(right, sizeof(right), "%s %u  ", clip.move ? "MOVE" : "COPY",
+                    (unsigned)clip.paths.size());
+  if (!cwd.empty())
+    snprintf(right + used, sizeof(right) - used, "%d/%d%s", sel, (int)entries.size() - 1,
+             listCut ? "+" : "");
+
+  std::string text = cwd.empty() ? "X open   L2/R2 light" : "L3 mark  START menu";
+  uint16_t color = C_GRAY;
+  if (footNote) {
+    text = footNote;
+    color = C_YELLOW;
+  } else if (!cwd.empty() && sel > 0 && sel < (int)entries.size() &&
+             entries[sel].name.size() > 20) {
+    text = entries[sel].name;
+    color = C_WHITE;
   }
+  const size_t room = 51 - strlen(right);
+  if (text.size() > room)            // keep the end: episode numbers, extension
+    text = text.substr(0, room - 17) + "~" + text.substr(text.size() - 16);
+  gfx->setTextColor(color);
+  gfx->setCursor(4, 230);
+  gfx->print(text.c_str());
+  gfx->setTextColor(C_GRAY);
+  gfx->setCursor(316 - (int)strlen(right) * 6, 230);
+  gfx->print(right);
 }
 
 static void drawBrowser() {
@@ -2838,6 +2902,7 @@ static void drawBrowser() {
   int first = (sel / ROWS) * ROWS;
   for (int i = first; i < first + ROWS; i++) drawRow(i);
   footNote = nullptr;
+  noteUntil = 0;
   if (cwd.empty()) {
     if (!storageMounted(DRIVE_SD) && !storageMounted(DRIVE_USB))
       footNote = "No SD or USB drive found";
@@ -2926,13 +2991,22 @@ static void playFrom(int row) {
   drawBrowser();
 }
 
+static void flashNote(const char *text) {
+  footNote = text;
+  noteUntil = (millis() + 2000) | 1;
+  drawFooter();
+}
+
 static void openSelected() {
   if (entries.empty()) return;
   const Entry e = entries[sel];
   if (e.type == E_UP) { goUp(); return; }
   if (e.type == E_FILE) {
     const FileKind kind = kindOf(e.name.c_str());
-    if (kind == K_NONE) return;        // a leftover temporary file
+    if (kind == K_NONE) {
+      flashNote("Unsupported type (START for actions)");
+      return;
+    }
     if (kind == K_TXT || kind == K_CBZ) {
       if (kind == K_TXT) viewText(cwd + "/" + e.name, e.name.c_str());
       else viewComic(cwd + "/" + e.name, e.name.c_str());
@@ -2979,14 +3053,83 @@ static bool dropStale() {
   return true;
 }
 
-static void toggleMark() {
+// Marks every row from the anchor to the cursor with dragMark and puts rows
+// that have left that span back as they were.
+static void dragApply() {
+  const int lo = min(dragAnchor, sel), hi = max(dragAnchor, sel);
+  const int from = min(lo, min(dragAnchor, dragLast)), to = max(hi, max(dragAnchor, dragLast));
+  for (int i = from; i <= to; i++) {
+    if (entries[i].type == E_UP) continue;
+    const bool want = i >= lo && i <= hi ? dragMark : (dragRows[i] & 1) != 0;
+    if (want == ((dragRows[i] & 2) != 0)) continue;
+    const std::string path = cwd + "/" + entries[i].name;
+    const int m = markIndex(path);
+    if (want && m < 0) marks.push_back(path);
+    if (!want && m >= 0) marks.erase(marks.begin() + m);
+    dragRows[i] ^= 2;
+  }
+  dragLast = sel;
+}
+
+static void dragDraw(int old) {
+  if (sel / ROWS != old / ROWS) {
+    drawBrowser();
+  } else {
+    drawHeader();                    // only rows the cursor crossed can differ
+    for (int i = min(old, sel); i <= max(old, sel); i++) drawRow(i);
+  }
+  footNote = dragMark ? "Marking: move, then release L3" : "Unmarking: move, then release L3";
+  drawFooter();
+}
+
+static void dragBegin() {
   if (cwd.empty() || entries.empty() || entries[sel].type == E_UP) return;
-  const std::string path = cwd + "/" + entries[sel].name;
-  const int i = markIndex(path);
-  if (i >= 0) marks.erase(marks.begin() + i);
-  else marks.push_back(path);
-  drawHeader();
-  drawRow(sel);
+  dragRows.assign(entries.size(), 0);
+  if (!marks.empty())
+    for (size_t i = 1; i < entries.size(); i++)
+      if (markIndex(cwd + "/" + entries[i].name) >= 0) dragRows[i] = 3;
+  dragAnchor = dragLast = sel;
+  dragMark = !(dragRows[sel] & 1);   // the first row decides for the whole drag
+  dragging = true;
+  dragApply();
+  dragDraw(sel);
+}
+
+// Cursor keys while L3 is held. No wrap-around, so the span stays obvious.
+static void dragKeys(uint16_t k) {
+  const int n = entries.size(), old = sel;
+  if (k & PAD_UP)   sel = max(0, sel - 1);
+  if (k & PAD_DOWN) sel = min(n - 1, sel + 1);
+  if (k & PAD_L1)   sel = max(0, sel - ROWS);
+  if (k & PAD_R1)   sel = min(n - 1, sel + ROWS);
+  if (sel == old) return;
+  dragApply();
+  dragDraw(old);
+}
+
+static void dragFinish() {
+  dragging = false;
+  footNote = nullptr;
+  drawFooter();
+}
+
+// Hidden files must not stay marked, or Delete would act on things off screen.
+static void toggleShowAll() {
+  const std::string keep = entries[sel].name;
+  const int old = sel;
+  showAllFiles = !showAllFiles;
+  if (!showAllFiles)
+    for (size_t i = marks.size(); i-- > 0;) {
+      const char *leaf = marks[i].c_str() + marks[i].rfind('/') + 1;
+      struct stat st;
+      if (kindOf(leaf) == K_NONE && !leftover(leaf) && stat(marks[i].c_str(), &st) == 0 &&
+          !S_ISDIR(st.st_mode))
+        marks.erase(marks.begin() + i);
+    }
+  if (!loadDir(cwd)) { loadRoot(); return; }
+  sel = min(old, (int)entries.size() - 1);
+  for (size_t i = 0; i < entries.size(); i++)
+    if (entries[i].name == keep) sel = i;
 }
 
 // A boxed list. Returns the chosen row, or -1 for Circle / Square.
@@ -3340,9 +3483,9 @@ static void properties(const std::vector<std::string> &items) {
 }
 
 static void actionMenu() {
-  enum Act { A_COPY, A_MOVE, A_PASTE, A_NEW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL };
-  const char *items[9];
-  Act acts[9];
+  enum Act { A_COPY, A_MOVE, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL };
+  const char *items[10];
+  Act acts[10];
   int n = 0;
   auto add = [&](const char *text, Act a) { items[n] = text; acts[n++] = a; };
   const std::vector<std::string> t = targets();
@@ -3353,6 +3496,7 @@ static void actionMenu() {
   if (!cwd.empty()) {
     if (!clip.paths.empty()) add("Paste here", A_PASTE);
     add("New folder", A_NEW);
+    add(showAllFiles ? "Show all files: ON" : "Show all files: OFF", A_SHOW);
     if (entries.size() > 1) add("Select all", A_ALL);
     if (!marks.empty()) add("Clear marks", A_CLEAR);
   }
@@ -3384,6 +3528,7 @@ static void actionMenu() {
       endWrite();
       break;
     }
+    case A_SHOW: toggleShowAll(); break;
     case A_ALL:
       marks.clear();
       for (const Entry &e : entries)
@@ -3449,6 +3594,7 @@ void setup() {
   message("Checking SD card", "and USB drive...");
   storageBegin(3000);
   ringLoad();
+  loadPrefs();
   startScreen();
   drawBrowser();
   if (!ringStored) {
@@ -3466,18 +3612,32 @@ void loop() {
     drawBrowser();
   }
 
+  if (noteUntil && (int32_t)(millis() - noteUntil) >= 0) {
+    noteUntil = 0;
+    footNote = nullptr;
+    drawFooter();
+  }
+
   static Repeat scroll = {0, 0};
+  static uint32_t lastKey = 0;
   uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN | PAD_START);
   if (startTapped) { startTapped = false; k |= PAD_START; }
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
-  if (!k) { delay(5); return; }
+  if (dragging && !(padHeld & PAD_L3)) dragFinish();
+  if (!k) {
+    if (millis() - lastKey > 3000) savePrefs();
+    delay(5);
+    return;
+  }
+  lastKey = millis();
   autoPick = false;
+  if (!dragging && (k & PAD_L3)) dragBegin();
+  if (dragging) { dragKeys(k); return; }   // other buttons wait for the release
 
   const int n = entries.size(), old = sel;
   if (k & PAD_CROSS) { openSelected(); startTapped = false; return; }
   if (k & PAD_START) { actionMenu(); startTapped = false; return; }
-  if (k & PAD_L3) { toggleMark(); return; }
   if (k & (PAD_CIRCLE | PAD_SQUARE)) { goUp(); return; }
   if ((k & (PAD_TRIANGLE | PAD_SELECT)) && !cwd.empty()) {
     if (k & PAD_TRIANGLE) sortKey = (SortKey)((sortKey + 1) % 3);
