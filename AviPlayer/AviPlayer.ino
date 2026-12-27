@@ -52,9 +52,6 @@
 #include "Font6x12.h"
 #include "FontArabic.h"
 
-// copy / delete walk folders recursively: the default 8 KB is too tight
-SET_LOOP_TASK_STACK_SIZE(16 * 1024);
-
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
 #define JPEG_SLOT_SZ  (64 * 1024)
@@ -3401,6 +3398,11 @@ static void actionMenu() {
 }
 
 // -------------------------------------------------------------------- main
+// Copy / delete walk folders recursively, so the default 8 KB is too tight.
+// Keep this down here: the macro expands to a function, and Arduino puts its
+// generated prototypes above the first one, which must come after the types.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 static bool autoPick = true;         // until the first button press
 
 void setup() {
