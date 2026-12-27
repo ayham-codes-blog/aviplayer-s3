@@ -1,1 +1,76 @@
+name: Build aviplayer
+on:
+  push:
+  workflow_dispatch:
 
+env:
+  ESP32_CORE: "3.3.0"
+  GFX_VERSION: "1.6.5"
+  MSC_VERSION: "1.1.4"
+  ESP32_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  FQBN: esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,FlashMode=qio,PartitionScheme=huge_app
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and display library
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP32_INDEX"
+          arduino-cli core install "esp32:esp32@$ESP32_CORE" --additional-urls "$ESP32_INDEX"
+          arduino-cli lib update-index
+          arduino-cli lib install "GFX Library for Arduino@$GFX_VERSION"
+
+      - name: JPEG decoder (Espressif esp_new_jpeg, SIMD)
+        run: |
+          git clone --depth 1 https://github.com/sunfounder/arduino-esp-new-jpeg libs/esp_new_jpeg
+          echo "2d08f7ed9e0e265173e2a651bf889190db8cc172fa2dff6ef63ffa8c73d24cd8  libs/esp_new_jpeg/src/esp32s3/libesp_new_jpeg.a" | sha256sum -c
+
+      - name: USB mass-storage host driver (from espressif/esp-usb)
+        run: |
+          git clone https://github.com/espressif/esp-usb espusb
+          P=host/class/msc/usb_host_msc
+          REV=""
+          for c in $(git -C espusb log --format=%H -- "$P/idf_component.yml"); do
+            if git -C espusb show "$c:$P/idf_component.yml" 2>/dev/null \
+                 | grep -Eq "^version: *[\"']?${MSC_VERSION//./\\.}[\"']? *$"; then
+              REV=$c; break
+            fi
+          done
+          test -n "$REV" || { echo "::error::usb_host_msc $MSC_VERSION not found"; exit 1; }
+          git -C espusb checkout -q "$REV"
+          mkdir -p libs/usb_host_msc/src
+          cp -r espusb/$P/src/. espusb/$P/include/. libs/usb_host_msc/src/
+          if [ -d "espusb/$P/private_include" ]; then
+            cp -r espusb/$P/private_include/. libs/usb_host_msc/src/
+          fi
+          printf '%s\n' name=usb_host_msc "version=$MSC_VERSION" author=Espressif \
+            maintainer=Espressif sentence=USB_MSC_host paragraph=USB_MSC_host \
+            category=Communication architectures=esp32 > libs/usb_host_msc/library.properties
+
+      - name: Compile
+        run: |
+          rm -rf stage out build
+          mkdir -p stage/AviPlayer build
+          cp AviPlayer/AviPlayer.ino AviPlayer/*.h AviPlayer/Storage.cpp stage/AviPlayer/
+          arduino-cli compile --fqbn "$FQBN" --libraries "$PWD/libs" \
+            --output-dir "$PWD/out" stage/AviPlayer
+          cp out/AviPlayer.ino.bin build/
+
+      - name: Enforce 1 MB slot limit
+        run: |
+          SIZE=$(stat -c%s build/AviPlayer.ino.bin)
+          echo "AviPlayer.ino.bin: $SIZE / 1048576 bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "::error::Binary does not fit the 0x100000 slot"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: aviplayer-bin
+          path: build/*.bin
+          if-no-files-found: error
