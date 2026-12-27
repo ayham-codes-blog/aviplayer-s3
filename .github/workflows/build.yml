@@ -45,11 +45,8 @@ jobs:
           git -C espusb checkout -q "$REV"
           mkdir -p libs/usb_host_msc/src
           cp -r espusb/$P/src/. espusb/$P/include/. libs/usb_host_msc/src/
-          for d in priv_include private_include interface; do
-            if [ -d "espusb/$P/$d" ]; then
-              cp -r "espusb/$P/$d/." libs/usb_host_msc/src/
-            fi
-          done
+          find "espusb/$P" -name '*.h' -exec cp -f {} libs/usb_host_msc/src/ \;
+          ls -la libs/usb_host_msc/src/msc_scsi_bot.h
           # arduino-cli only discovers a library through a header at the top of
           # src/, and the component keeps its public headers in src/usb/.
           printf '%s\n' '#pragma once' '#include "usb/msc_host.h"' \
