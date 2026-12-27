@@ -21,7 +21,7 @@
 #include "esp_jpeg_dec.h"
 
 #include "PinsStorage.h"
-#include "AviDemux.h"
+#include "AviStream.h"
 #include "WavFile.h"
 #include "Ps1Pad.h"
 #include "Storage.h"
@@ -33,8 +33,12 @@
 #define AUDIO_BUF_SZ  (64 * 1024)
 #define IO_BUF_SZ     (32 * 1024)
 #define WAV_CHUNK     4096
-#define OSD_FRAMES    40
+#define OUT_RATE      44100          // I2S runs at this rate from boot onwards
+#define OUT_FRAMES    256
+#define HUD_MS        2000
 #define BAR_H         12
+#define BOT_H         22
+#define RESUME_SLOTS  16
 #define ROWS          11
 #define ROW_H         18
 #define LIST_Y        28
@@ -57,13 +61,21 @@ static Arduino_GFX *gfx = new Arduino_ILI9341(bus, TFT_RST, TFT_ROTATION, false 
 
 enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLAY_BAD };
 
+enum PlayMode { MODE_ALL, MODE_ONE, MODE_SHUFFLE };
+
 struct Frame { int slot; uint32_t len; uint32_t index; };   // slot -1 = end
+struct Hud {
+  bool on;
+  char top[54];
+  char bottom[40];
+  uint16_t fill;                     // progress, 0..312
+};
 struct Shot {
-  int fb;
+  int fb;                            // -1 = redraw the HUD only
   int16_t x, y;
   uint16_t w, h;
-  bool fresh;                        // first frame of a file
-  char bar[54];                      // overlay text, empty = none
+  bool fresh;                        // screen was just cleared
+  Hud hud;
 };
 
 static uint8_t *jpegSlot[JPEG_SLOTS];
@@ -73,21 +85,54 @@ static StaticStreamBuffer_t audioCtl;
 static StreamBufferHandle_t audioSB;
 static QueueHandle_t freeQ, readyQ, fbFreeQ, showQ;
 static jpeg_dec_handle_t jpeg;
-static AviDemux avi;
-static WavFile wav;
+static AviStream avi;
 
-static volatile bool abortFile, readerDone;
-static volatile bool audioRun, audioPaused, audioEof, audioIdle = true;
+static volatile bool abortFile;
+static volatile bool audioRun, audioPaused, audioStarved, audioIdle = true;
+static volatile uint32_t audioConsumed;    // input sample frames played
+static volatile uint32_t shotsSent, shotsDone;
+static volatile uint32_t audioRate = 22050;
+static volatile int audioCh = 1;
 static volatile int volumePct = 100;       // 0..150
+static volatile int speedPct = 100;        // 100, 125, 150
+static volatile bool muted = false;
 static int backlight = 208;                // 16..255
+static PlayMode playMode = MODE_ALL;
+
+// playback requests, set by the controller
+static bool stopRequested, paused;
+static int skipDelta;
+static int32_t seekDeltaMs;
+static uint32_t hudUntil;
 
 static i2s_chan_handle_t tx;
-static portMUX_TYPE clockMux = portMUX_INITIALIZER_UNLOCKED;
-static int64_t audioT0;                    // 0 = DMA not running
-static uint64_t audioSamples;              // sample frames handed to I2S
-static int64_t audioHoldUs;                // clock value while DMA is stopped
-static uint32_t audioRate = 22050;
-static uint16_t audioCh = 1;
+
+// Media time. With sound it follows the samples actually played.
+struct MediaClock {
+  bool sound;
+  int64_t base, last, at;
+
+  void start(bool withSound, int64_t us) {
+    sound = withSound;
+    base = last = us;
+    at = esp_timer_get_time();
+  }
+  int64_t now() {
+    int64_t t = esp_timer_get_time();
+    if (!sound) {
+      if (!paused) base += (t - at) * speedPct / 100;
+      at = t;
+      return base;
+    }
+    int64_t played = base + (int64_t)((uint64_t)audioConsumed * 1000000ULL / audioRate);
+    if (paused || played != last) { last = played; at = t; }
+    int64_t idle = t - at;
+    // smooth between audio blocks; if the track runs dry, carry on after 300 ms
+    int64_t ahead = idle < 6000 ? idle : idle < 300000 ? 6000 : idle - 294000;
+    int64_t us = played + (ahead - 70000) * speedPct / 100;   // minus DMA delay
+    return us > base ? us : base;
+  }
+};
 
 // ------------------------------------------------------------------- input
 static void backToMenu() {
@@ -113,7 +158,7 @@ static uint16_t pollInput() {
     if (!downAt) downAt = millis() | 1;
     else if (millis() - downAt > 1500) { backToMenu(); downAt = millis() | 1; }
   } else {
-    if (downAt && millis() - downAt > 30 && millis() - downAt < 1500) tap = PAD_RIGHT;
+    if (downAt && millis() - downAt > 30 && millis() - downAt < 1500) tap = PAD_R1;
     downAt = 0;
   }
 
@@ -121,8 +166,16 @@ static uint16_t pollInput() {
   const uint16_t combo = PAD_START | PAD_SELECT | PAD_L1 | PAD_R1;
   if ((held & combo) == combo) backToMenu();
   uint16_t pressed = held & ~prev;
+  uint16_t released = prev & ~held;
   prev = held;
-  if (held & PAD_SELECT) return tap;     // Select is only used for the combo
+
+  // Select counts as a tap on release, and only if nothing joined it.
+  static bool selectClean = false;
+  if (pressed & PAD_SELECT) selectClean = true;
+  if ((held & PAD_SELECT) && (held & ~PAD_SELECT)) selectClean = false;
+  if (held & PAD_SELECT) return tap;
+  pressed &= ~PAD_SELECT;
+  if ((released & PAD_SELECT) && selectClean) pressed |= PAD_SELECT;
   return pressed | tap;
 }
 
@@ -134,27 +187,33 @@ static uint16_t waitMs(uint32_t ms) {
   return k;
 }
 
-static int volumeShown() { return volumePct; }
 static int brightShown() { return backlight * 100 / 255; }
 
-// Volume / brightness keys. Returns true if something changed.
-static bool adjustLevels(uint16_t k) {
-  bool changed = false;
-  if (k & PAD_UP)   { volumePct = min(150, volumePct + 10); changed = true; }
-  if (k & PAD_DOWN) { volumePct = max(0, volumePct - 10); changed = true; }
-  if (k & (PAD_R2 | PAD_L2)) {
-    backlight = constrain(backlight + ((k & PAD_R2) ? 24 : -24), 16, 255);
-    ledcWrite(TFT_BL, backlight);
-    changed = true;
-  }
-  return changed;
+static void volumeText(char *out, size_t cap) {
+  if (muted) snprintf(out, cap, "MUTE   ");
+  else snprintf(out, cap, "VOL%3d%%", volumePct);
 }
 
-static PlayResult actionFor(uint16_t k) {
-  if (k & (PAD_CIRCLE | PAD_SQUARE)) return PLAY_STOP;
-  if (k & (PAD_RIGHT | PAD_R1)) return PLAY_NEXT;
-  if (k & (PAD_LEFT | PAD_L1)) return PLAY_PREV;
-  return PLAY_CONTINUE;
+static void adjustBrightness(uint16_t k) {
+  backlight = constrain(backlight + ((k & PAD_R2) ? 24 : -24), 16, 255);
+  ledcWrite(TFT_BL, backlight);
+}
+
+static void playbackKeys(uint16_t k) {
+  if (!k) return;
+  if (k & (PAD_CIRCLE | PAD_SQUARE)) stopRequested = true;
+  if (k & PAD_R1) skipDelta = 1;
+  if (k & PAD_L1) skipDelta = -1;
+  if (k & (PAD_CROSS | PAD_START)) { paused = !paused; audioPaused = paused; }
+  if (k & PAD_RIGHT) seekDeltaMs += 10000;
+  if (k & PAD_LEFT) seekDeltaMs -= 10000;
+  if (k & PAD_UP)   { muted = false; volumePct = min(150, volumePct + 10); }
+  if (k & PAD_DOWN) { muted = false; volumePct = max(0, volumePct - 10); }
+  if (k & PAD_SELECT) muted = !muted;
+  if (k & (PAD_R2 | PAD_L2)) adjustBrightness(k);
+  if (k & PAD_TRIANGLE) playMode = (PlayMode)((playMode + 1) % 3);
+  if (k & (PAD_R3 | PAD_L3)) speedPct = speedPct >= 150 ? 100 : speedPct + 25;
+  hudUntil = millis() + HUD_MS;
 }
 
 // ------------------------------------------------------------------ screen
@@ -171,28 +230,69 @@ static void fatal(const char *why) {
   for (;;) waitMs(1000);
 }
 
-static void drawBar(const char *text) {
-  gfx->fillRect(0, 0, 320, BAR_H, C_NAVY);
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_WHITE);
-  gfx->setCursor(2, 2);
-  gfx->print(text);
+static void clockText(char *out, size_t cap, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  if (s >= 3600)
+    snprintf(out, cap, "%lu:%02lu:%02lu", (unsigned long)(s / 3600),
+             (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
+  else
+    snprintf(out, cap, "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
 }
 
-static void barText(char *out, size_t cap, const char *name) {
-  snprintf(out, cap, "%-30.30s VOL%3d%% BL%3d%%", name, volumeShown(), brightShown());
+static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on) {
+  Hud h = {};
+  h.on = on;
+  if (!on) return h;
+  static const char *const modes[] = {"ALL", "REPEAT 1", "SHUFFLE"};
+  const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x" : "1.0x";
+  char vol[10], a[12], b[12];
+  volumeText(vol, sizeof(vol));
+  snprintf(h.top, sizeof(h.top), "%-20.20s %-5s %-8s %s BL%3d%%", name, speed,
+           modes[playMode], vol, brightShown());
+  if (durMs && posMs > durMs) posMs = durMs;
+  clockText(a, sizeof(a), posMs);
+  clockText(b, sizeof(b), durMs);
+  snprintf(h.bottom, sizeof(h.bottom), "%s %s / %s", paused ? "||" : "> ", a, b);
+  h.fill = durMs ? (uint16_t)((uint64_t)posMs * 312 / durMs) : 0;
+  return h;
+}
+
+static bool sameHud(const Hud &a, const Hud &b) {
+  return a.on == b.on && a.fill == b.fill && !strcmp(a.top, b.top) &&
+         !strcmp(a.bottom, b.bottom);
+}
+
+// Display task only. Repaints just the bar whose content changed.
+static void drawHud(const Hud &h, const Hud &old) {
+  gfx->setTextSize(1);
+  if (!old.on || strcmp(h.top, old.top)) {
+    gfx->fillRect(0, 0, 320, BAR_H, C_NAVY);
+    gfx->setTextColor(C_WHITE);
+    gfx->setCursor(2, 2);
+    gfx->print(h.top);
+  }
+  if (!old.on) gfx->fillRect(0, 240 - BOT_H, 320, BOT_H, C_NAVY);
+  if (!old.on || h.fill != old.fill || strcmp(h.bottom, old.bottom)) {
+    gfx->setTextColor(C_WHITE, C_NAVY);
+    gfx->setCursor(4, 240 - BOT_H + 3);
+    gfx->printf("%-30.30s", h.bottom);
+    gfx->fillRect(4, 232, h.fill, 5, C_GREEN);
+    gfx->fillRect(4 + h.fill, 232, 312 - h.fill, 5, C_GRAY);
+  }
 }
 
 // ------------------------------------------------------------------- audio
-static bool audioOpen(uint32_t rate) {
+// The channel is enabled once at boot and never disabled or deleted again.
+// The audio task always feeds it: resampled PCM, or zeros.
+static bool audioOpen() {
   i2s_chan_config_t ch = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   ch.dma_desc_num = 6;
-  ch.dma_frame_num = 512;
+  ch.dma_frame_num = 512;            // 70 ms of buffering at 44.1 kHz
   ch.auto_clear = true;              // silence on underrun
   if (i2s_new_channel(&ch, &tx, nullptr) != ESP_OK) return false;
 
   i2s_std_config_t sc = {};
-  sc.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+  sc.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(OUT_RATE);
   sc.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                      I2S_SLOT_MODE_STEREO);
   sc.gpio_cfg.mclk = I2S_GPIO_UNUSED;
@@ -200,185 +300,144 @@ static bool audioOpen(uint32_t rate) {
   sc.gpio_cfg.ws = (gpio_num_t)I2S_LRC;
   sc.gpio_cfg.dout = (gpio_num_t)I2S_DOUT;
   sc.gpio_cfg.din = I2S_GPIO_UNUSED;
-  return i2s_channel_init_std_mode(tx, &sc) == ESP_OK;
+  return i2s_channel_init_std_mode(tx, &sc) == ESP_OK &&
+         i2s_channel_enable(tx) == ESP_OK;
 }
 
-// Audio task only. The i2s_std equivalent of i2s_zero_dma_buffer(): leaves the
-// channel disabled with silent DMA buffers. (The legacy driver that owns that
-// function cannot be linked alongside i2s_std.)
-static void zeroDma(bool enabled) {
-  static const uint8_t zeros[512] = {0};
-  if (!enabled) i2s_channel_enable(tx);      // enable + disable rewinds preload
-  i2s_channel_disable(tx);
-  size_t loaded;
-  do {
-    loaded = 0;
-    i2s_channel_preload_data(tx, zeros, sizeof(zeros), &loaded);
-  } while (loaded == sizeof(zeros));
-  i2s_channel_enable(tx);
-  i2s_channel_disable(tx);
-}
-
-// Time for the 6 x 512 frame DMA ring to play out, plus a margin.
-static uint32_t dmaDrainMs() { return 3072UL * 1000 / audioRate + 60; }
-
-static uint64_t samplesFed() {
-  portENTER_CRITICAL(&clockMux);
-  uint64_t n = audioSamples;
-  portEXIT_CRITICAL(&clockMux);
-  return n;
-}
-
+// Linear-interpolation resampler: handles the file rate and playback speed.
 static void audioTask(void *) {
-  alignas(4) static uint8_t in[1028];
-  static int16_t out[1024];          // 512 stereo frames
-  bool on = false, loaded = false;   // DMA running / holds preloaded data
-  size_t carry = 0;
-  uint64_t base = 0;                 // audioSamples when preloading began
-
-  auto start = [&]() {
-    i2s_channel_enable(tx);
-    on = true;
-    portENTER_CRITICAL(&clockMux);
-    audioT0 = esp_timer_get_time() - (int64_t)(base * 1000000ULL / audioRate);
-    portEXIT_CRITICAL(&clockMux);
-  };
+  static uint8_t in[1024];
+  static int16_t out[OUT_FRAMES * 2];
+  size_t len = 0, pos = 0;
+  int32_t s0 = 0, s1 = 0;
+  uint32_t phase = 0x10000;          // 16.16 position between s0 and s1
 
   for (;;) {
-    if (!audioRun || audioPaused) {
-      if (on || loaded) { zeroDma(on); on = loaded = false; }
-      portENTER_CRITICAL(&clockMux);
-      audioT0 = 0;
-      audioHoldUs = (int64_t)(audioSamples * 1000000ULL / audioRate);
-      portEXIT_CRITICAL(&clockMux);
-      if (!audioRun) carry = 0;
-      audioIdle = true;
-      vTaskDelay(pdMS_TO_TICKS(5));
-      continue;
-    }
-    audioIdle = false;
-    const size_t frameBytes = 2 * audioCh;
-    size_t n = carry + xStreamBufferReceive(audioSB, in + carry, 1024 - carry,
-                                            pdMS_TO_TICKS(10));
-    size_t frames = n / frameBytes;
-    if (!frames) {
-      carry = n;
-      if (audioEof && loaded && !on) start();    // clip shorter than the DMA
-      continue;
-    }
-    const int16_t *src = (const int16_t *)in;
-    const int vol = volumePct;
-    for (size_t i = 0; i < frames; i++) {
-      int32_t v = audioCh == 2 ? (src[2 * i] + src[2 * i + 1]) >> 1 : src[i];
-      v = v * vol / 100;
-      v = constrain(v, -32768, 32767);
-      out[2 * i] = out[2 * i + 1] = (int16_t)v;
-    }
-    carry = n - frames * frameBytes;
-    if (carry) memmove(in, in + n - carry, carry);
-
-    // after an underrun, move the clock origin so video does not race ahead
-    portENTER_CRITICAL(&clockMux);
-    if (audioT0) {
-      int64_t now = esp_timer_get_time();
-      int64_t fed = (int64_t)(audioSamples * 1000000ULL / audioRate);
-      if (now - audioT0 > fed) audioT0 = now - fed;
-    }
-    portEXIT_CRITICAL(&clockMux);
-
-    const uint8_t *p = (const uint8_t *)out;
-    size_t bytes = frames * 4, done = 0;
-    if (!on) {                       // fill DMA before starting the clock
-      if (!loaded) base = audioSamples;
-      size_t got = 0;
-      i2s_channel_preload_data(tx, p, bytes, &got);
-      loaded = true;
-      done = got;
-      if (got == bytes) {            // room left: keep preloading
-        portENTER_CRITICAL(&clockMux);
-        audioSamples += frames;
-        portEXIT_CRITICAL(&clockMux);
-        continue;
+    int n = 0;
+    if (!audioRun) {
+      len = pos = 0;
+      s0 = s1 = 0;
+      phase = 0x10000;
+      audioStarved = false;
+      audioIdle = true;              // stream buffer is now free to reset
+    } else if (!audioPaused) {
+      audioIdle = false;
+      const int ch = audioCh;
+      const size_t frameBytes = 2 * ch;
+      const uint32_t step =
+          (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / OUT_RATE);
+      const int vol = muted ? 0 : volumePct;
+      bool dry = false;
+      while (n < OUT_FRAMES && !dry) {
+        while (phase >= 0x10000) {
+          if (len - pos < frameBytes) {
+            memmove(in, in + pos, len - pos);
+            len -= pos;
+            pos = 0;
+            len += xStreamBufferReceive(audioSB, in + len, sizeof(in) - len, 0);
+            if (len < frameBytes) { dry = true; break; }
+          }
+          const int16_t *p = (const int16_t *)(in + pos);
+          pos += frameBytes;
+          s0 = s1;
+          s1 = ch == 2 ? (p[0] + p[1]) >> 1 : p[0];
+          phase -= 0x10000;
+          audioConsumed = audioConsumed + 1;
+        }
+        if (dry) break;
+        int32_t v = s0 + (((s1 - s0) * (int32_t)(phase >> 1)) >> 15);
+        v = constrain(v * vol / 100, -32768, 32767);
+        out[2 * n] = out[2 * n + 1] = (int16_t)v;
+        n++;
+        phase += step;
       }
-      start();
+      audioStarved = dry;
     }
+    if (n < OUT_FRAMES) memset(out + 2 * n, 0, (OUT_FRAMES - n) * 4);
     size_t written = 0;
-    i2s_channel_write(tx, p + done, bytes - done, &written, portMAX_DELAY);
-    portENTER_CRITICAL(&clockMux);
-    audioSamples += frames;
-    portEXIT_CRITICAL(&clockMux);
+    i2s_channel_write(tx, out, sizeof(out), &written, 50);   // 50 ms timeout
   }
 }
 
-// Stop the audio task and wait until it has silenced the DMA buffers.
+// Something did not stop in time: say what, and leave the boot combo working.
+static void stuck(const char *stage) {
+  Serial.printf("stuck: %s\n", stage);
+  message("Stuck while stopping:", stage);
+  for (;;) waitMs(1000);
+}
+
+// Switch the output to silence and release the stream buffer.
 static void audioStop() {
   audioIdle = false;                 // wait for a fresh acknowledgement
   audioRun = false;
-  while (!audioIdle) delay(2);
-  audioPaused = false;
-}
-
-static void audioPause(bool pause) {
-  if (pause) {
-    audioIdle = false;
-    audioPaused = true;
-    while (audioRun && !audioIdle) delay(2);
-  } else {
-    audioPaused = false;
+  uint32_t t = millis();
+  while (!audioIdle) {
+    if (millis() - t > 1000) stuck("audio");
+    delay(2);
   }
 }
 
-// Only call while audio is stopped. Set audioRun afterwards to start.
-static void audioPrepare(uint32_t rate, uint16_t channels) {
+// Only after audioStop(), with no writer running. Set audioRun to start.
+static void audioPrepare(uint32_t rate, int channels) {
   audioRate = rate;
   audioCh = channels;
-  i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(rate);
-  i2s_channel_reconfig_std_clock(tx, &clk);
   xStreamBufferReset(audioSB);
-  audioSamples = 0;
-  audioT0 = 0;
-  audioHoldUs = 0;
-  audioEof = false;
-  audioPaused = false;
+  audioConsumed = 0;
 }
 
 // ----------------------------------------------------------------- display
 static void displayTask(void *) {
-  static char drawn[54] = "";
+  static Hud drawn = {};
   Shot s;
   for (;;) {
     xQueueReceive(showQ, &s, portMAX_DELAY);
-    if (s.fresh) drawn[0] = 0;
-    int skip = 0;                    // frame rows hidden behind the overlay
-    if (s.bar[0]) {
-      if (strcmp(s.bar, drawn)) { drawBar(s.bar); strcpy(drawn, s.bar); }
-      if (s.y < BAR_H) skip = BAR_H - s.y;
-    } else if (drawn[0]) {
-      if (s.y > 0) gfx->fillRect(0, 0, 320, BAR_H, C_BLACK);   // letterboxed
-      drawn[0] = 0;
+    if (s.fresh) drawn.on = false;
+    int top = 0, bottom = 240;       // screen rows the video may use
+    if (s.hud.on) {
+      drawHud(s.hud, drawn);
+      top = BAR_H;
+      bottom = 240 - BOT_H;
+    } else if (drawn.on && s.fb >= 0 && (s.x > 0 || s.y > 0)) {
+      gfx->fillRect(0, 0, 320, BAR_H, C_BLACK);             // letterboxed
+      gfx->fillRect(0, 240 - BOT_H, 320, BOT_H, C_BLACK);
     }
-    // RGB565 little-endian, row stride = decoded width * 2
-    if (skip < s.h)
-      gfx->draw16bitRGBBitmap(s.x, s.y + skip, fb[s.fb] + (size_t)skip * s.w,
-                              s.w, s.h - skip);
-    xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
+    drawn = s.hud;
+    if (s.fb >= 0) {
+      int skip = s.y < top ? top - s.y : 0;
+      int rows = min((int)s.h, bottom - s.y) - skip;
+      // RGB565 little-endian, row stride = decoded width * 2
+      if (rows > 0)
+        gfx->draw16bitRGBBitmap(s.x, s.y + skip, fb[s.fb] + (size_t)skip * s.w,
+                                s.w, rows);
+      xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
+    }
+    shotsDone = shotsDone + 1;
   }
 }
 
+static void show(const Shot &s) {
+  shotsSent = shotsSent + 1;
+  xQueueSend(showQ, &s, portMAX_DELAY);
+}
+
 static void displayWaitIdle() {
-  while (uxQueueMessagesWaiting(fbFreeQ) < 2) delay(2);
+  uint32_t t = millis();
+  while (shotsDone != shotsSent) {
+    if (millis() - t > 3000) stuck("display");
+    delay(2);
+  }
 }
 
 // ------------------------------------------------------------------ reader
 static void readerTask(void *) {
-  uint32_t size, index = 0;
-  AviDemux::Type type;
+  uint32_t size;
+  AviStream::Type type;
   static uint8_t chunk[4096];
   const bool wantAudio = avi.hasAudio;
 
-  while (!abortFile && (type = avi.next(size)) != AviDemux::END) {
-    if (type == AviDemux::VIDEO) {
-      uint32_t i = index++;
+  while (!abortFile && (type = avi.next(size)) != AviStream::END) {
+    if (type == AviStream::VIDEO) {
+      uint32_t i = avi.index;
       if (!size || size > JPEG_SLOT_SZ) continue;   // dropped/oversize frame
       int slot = -1;
       while (!abortFile && xQueueReceive(freeQ, &slot, pdMS_TO_TICKS(20)) != pdTRUE) {}
@@ -395,10 +454,45 @@ static void readerTask(void *) {
       }
     }                                // no audio stream: chunks are skipped
   }
-  readerDone = true;
-  Frame end = {-1, 0, 0};
+  Frame end = {-1, 0, 0};            // last thing this task touches
   xQueueSend(readyQ, &end, portMAX_DELAY);
   vTaskDelete(nullptr);
+}
+
+// ------------------------------------------------------------------ resume
+// RAM only: forgotten on reboot, nothing is ever written to flash or FAT32.
+struct Resume { std::string path; uint32_t ms; };
+static std::vector<Resume> resumes;
+
+static uint32_t resumeGet(const std::string &path) {
+  for (const auto &r : resumes)
+    if (r.path == path) return r.ms;
+  return 0;
+}
+
+static void resumePut(const std::string &path, uint32_t ms, uint32_t durMs) {
+  for (size_t i = 0; i < resumes.size(); i++)
+    if (resumes[i].path == path) { resumes.erase(resumes.begin() + i); break; }
+  if (!ms || (durMs && ms + 5000 >= durMs)) return;
+  resumes.push_back({path, ms});
+  if (resumes.size() > RESUME_SLOTS) resumes.erase(resumes.begin());
+}
+
+static bool usbLost(const std::string &path) {
+  return path.rfind("/usb", 0) == 0 && storageUsbRemoved();
+}
+
+static void startRequests() {
+  stopRequested = paused = false;
+  audioPaused = false;
+  skipDelta = 0;
+  seekDeltaMs = 0;
+  hudUntil = millis() + HUD_MS;
+}
+
+static PlayResult requested(bool finished) {
+  if (skipDelta) return skipDelta > 0 ? PLAY_NEXT : PLAY_PREV;
+  return !stopRequested && finished ? PLAY_DONE : PLAY_STOP;
 }
 
 // ------------------------------------------------------------------- video
@@ -421,6 +515,50 @@ static bool decode(const Frame &f, int target, Shot &s) {
   return true;
 }
 
+static bool readerActive = false;
+
+static void startPipeline(MediaClock &clock) {
+  xQueueReset(freeQ);
+  xQueueReset(readyQ);
+  for (int i = 0; i < JPEG_SLOTS; i++) xQueueSend(freeQ, &i, 0);
+  const bool sound = avi.hasAudio;
+  int64_t startUs = (int64_t)avi.index * avi.usPerFrame;
+  if (sound) {
+    audioPrepare(avi.sampleRate, avi.channels);
+    startUs = (int64_t)((uint64_t)avi.audioBytes * 1000000ULL /
+                        (avi.sampleRate * avi.channels * 2));
+  } else {
+    xStreamBufferReset(audioSB);
+  }
+  abortFile = false;
+  readerActive = true;
+  xTaskCreatePinnedToCore(readerTask, "reader", 6144, nullptr, 3, nullptr, 0);
+
+  // prebuffer
+  uint32_t t = millis();
+  while (uxQueueMessagesWaiting(readyQ) < 8 &&
+         xStreamBufferSpacesAvailable(audioSB) > 8192 && millis() - t < 500)
+    delay(2);
+  clock.start(sound, startUs);
+  audioRun = sound;
+}
+
+// Silence first, then let the reader leave the file. The file stays open.
+static void stopPipeline() {
+  audioStop();
+  abortFile = true;
+  uint32_t t = millis();
+  while (readerActive) {
+    Frame f;
+    if (xQueueReceive(readyQ, &f, pdMS_TO_TICKS(20)) == pdTRUE) {
+      if (f.slot < 0) readerActive = false;
+      else xQueueSend(freeQ, &f.slot, 0);
+    }
+    pollInput();                     // boot combo stays live
+    if (millis() - t > 8000) stuck("file reader");
+  }
+}
+
 static PlayResult playAvi(const std::string &path, const char *name) {
   if (!avi.open(path.c_str(), ioBuf, IO_BUF_SZ) || !avi.isMjpeg ||
       avi.width > 320 || avi.height > 240) {
@@ -428,230 +566,214 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     message("Unsupported file", "Need MJPEG <=320x240");
     return PLAY_BAD;
   }
-  const bool sound = avi.hasAudio;
-  if (sound && (avi.audioFormat != 1 || avi.channels < 1 || avi.channels > 2 ||
-                avi.bits != 16 || avi.sampleRate < 8000 || avi.sampleRate > 48000)) {
+  if (avi.hasAudio && (avi.audioFormat != 1 || avi.channels < 1 || avi.channels > 2 ||
+                       avi.bits != 16 || avi.sampleRate < 8000 || avi.sampleRate > 48000)) {
     avi.close();
     message("Unsupported audio", "Need pcm_s16le");
     return PLAY_BAD;
   }
-  if (sound) audioPrepare(avi.sampleRate, avi.channels);
-  else xStreamBufferReset(audioSB);
-
-  // reset the pipeline (reader and audio are both stopped at this point)
-  xQueueReset(freeQ);
-  xQueueReset(readyQ);
-  for (int i = 0; i < JPEG_SLOTS; i++) xQueueSend(freeQ, &i, 0);
-  abortFile = false;
-  readerDone = false;
+  const uint32_t durMs = (uint32_t)((uint64_t)avi.totalFrames * avi.usPerFrame / 1000);
+  startRequests();
   gfx->fillScreen(C_BLACK);
-  xTaskCreatePinnedToCore(readerTask, "reader", 6144, nullptr, 3, nullptr, 0);
 
-  // prebuffer
-  uint32_t start = millis();
-  while (!readerDone && uxQueueMessagesWaiting(readyQ) < 8 &&
-         xStreamBufferSpacesAvailable(audioSB) > 8192 && millis() - start < 2000)
-    delay(2);
+  uint32_t posMs = resumeGet(path);
+  if (posMs) {
+    uint32_t frame = (uint32_t)((uint64_t)posMs * 1000 / avi.usPerFrame);
+    if (!avi.seekFrame(frame)) { avi.seekFrame(0); posMs = 0; frame = 0; }
+    avi.index = frame;
+  }
+  MediaClock clock;
+  startPipeline(clock);
 
-  audioRun = sound;
-  int64_t wallT0 = esp_timer_get_time();   // start of the silent-video clock
-  int64_t audioSince = wallT0;             // last audio (re)start
-  int osd = OSD_FRAMES;
-  bool fresh = true;
-  PlayResult result = PLAY_CONTINUE;
-  uint32_t shown = 0, dropped = 0;
+  bool fresh = true, needFrame = true, finished = false;
+  Hud lastHud = {};
 
-  auto clockUs = [&]() -> int64_t {
-    int64_t now = esp_timer_get_time();
-    if (!sound) return now - wallT0;
-    portENTER_CRITICAL(&clockMux);
-    int64_t t0 = audioT0;
-    int64_t fed = (int64_t)(audioSamples * 1000000ULL / audioRate);
-    int64_t hold = audioHoldUs;
-    portEXIT_CRITICAL(&clockMux);
-    if (!t0) {                       // DMA still filling, or no audio data at all
-      int64_t stalled = now - audioSince - 1000000;
-      return hold + (stalled > 0 ? stalled : 0);
+  while (!stopRequested && !skipDelta) {
+    playbackKeys(pollInput());
+    if (usbLost(path)) stopRequested = true;
+    if (stopRequested || skipDelta) break;
+
+    if (seekDeltaMs) {
+      int64_t target = (int64_t)posMs + seekDeltaMs;
+      seekDeltaMs = 0;
+      if (durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
+      if (target < 0) target = 0;
+      stopPipeline();
+      displayWaitIdle();
+      uint32_t frame = (uint32_t)(target * 1000 / avi.usPerFrame);
+      if (!avi.seekFrame(frame)) { avi.seekFrame(0); frame = 0; }
+      avi.index = frame;
+      posMs = (uint32_t)((uint64_t)frame * avi.usPerFrame / 1000);
+      startPipeline(clock);
+      needFrame = true;
+      hudUntil = millis() + HUD_MS;
+      continue;
     }
-    int64_t wall = now - t0;
-    if (wall <= fed) return wall;
-    // audio ran dry: hold briefly, then carry on by wall time
-    return wall - fed <= 300000 ? fed : wall - 300000;
-  };
 
-  auto stopWith = [&](PlayResult r) { result = r; abortFile = true; };
-
-  auto pauseHere = [&]() {
-    int64_t from = esp_timer_get_time();
-    audioPause(true);
-    displayWaitIdle();
-    char title[40], bar[54];
-    snprintf(title, sizeof(title), "|| %s", name);
-    barText(bar, sizeof(bar), title);
-    drawBar(bar);
-    while (result == PLAY_CONTINUE) {
-      uint16_t k = pollInput();
-      PlayResult a = actionFor(k);
-      if (a != PLAY_CONTINUE) stopWith(a);
-      else if (k & (PAD_CROSS | PAD_START)) break;
-      else if (adjustLevels(k)) { barText(bar, sizeof(bar), title); drawBar(bar); }
-      if (storageUsbRemoved() && path.rfind("/usb", 0) == 0) stopWith(PLAY_STOP);
+    Hud hud = makeHud(name, posMs, durMs, paused || (int32_t)(hudUntil - millis()) > 0);
+    if (paused && !needFrame) {
+      clock.now();
+      if (!sameHud(hud, lastHud) && hud.on) {
+        Shot s = {};
+        s.fb = -1;
+        s.hud = hud;
+        show(s);
+        lastHud = hud;
+      }
       delay(10);
+      continue;
     }
-    int64_t now = esp_timer_get_time();
-    wallT0 += now - from;
-    audioSince = now;
-    if (result == PLAY_CONTINUE) audioPause(false);
-    osd = OSD_FRAMES;
-    fresh = true;
-  };
 
-  auto service = [&]() {
-    if (result != PLAY_CONTINUE) return;
-    if (storageUsbRemoved() && path.rfind("/usb", 0) == 0) { stopWith(PLAY_STOP); return; }
-    uint16_t k = pollInput();
-    PlayResult a = actionFor(k);
-    if (a != PLAY_CONTINUE) stopWith(a);
-    else if (k & (PAD_CROSS | PAD_START)) pauseHere();
-    else if (adjustLevels(k)) osd = OSD_FRAMES;
-  };
-
-  for (;;) {
-    service();
     Frame f;
     if (xQueueReceive(readyQ, &f, pdMS_TO_TICKS(15)) != pdTRUE) continue;
-    if (f.slot < 0) break;
-    if (abortFile) { xQueueSend(freeQ, &f.slot, 0); continue; }   // drain
+    if (f.slot < 0) { readerActive = false; finished = true; break; }
     int64_t due = (int64_t)f.index * avi.usPerFrame;
 
     // too late and another frame is waiting: skip to catch up
-    if (clockUs() > due + 2 * (int64_t)avi.usPerFrame && uxQueueMessagesWaiting(readyQ)) {
-      dropped++;
+    if (!needFrame && clock.now() > due + 2 * (int64_t)avi.usPerFrame &&
+        uxQueueMessagesWaiting(readyQ)) {
       xQueueSend(freeQ, &f.slot, 0);
       continue;
     }
     int target;
-    xQueueReceive(fbFreeQ, &target, portMAX_DELAY);
+    if (xQueueReceive(fbFreeQ, &target, pdMS_TO_TICKS(3000)) != pdTRUE) stuck("display");
     Shot s = {};
     bool ok = decode(f, target, s);
     xQueueSend(freeQ, &f.slot, 0);
     if (!ok) { xQueueSend(fbFreeQ, &target, 0); continue; }
 
     uint32_t waitStart = millis();
-    while (clockUs() < due && millis() - waitStart < 500 + avi.usPerFrame / 1000) {
-      if (due - clockUs() > 2000) vTaskDelay(1);
-    }
+    while (!needFrame && clock.now() < due &&
+           millis() - waitStart < 500 + avi.usPerFrame / 1000)
+      vTaskDelay(1);
+    posMs = (uint32_t)(due / 1000);
+    s.hud = hud;
     s.fresh = fresh;
-    fresh = false;
-    if (osd > 0) { barText(s.bar, sizeof(s.bar), name); osd--; }
-    xQueueSend(showQ, &s, portMAX_DELAY);
-    shown++;
+    fresh = needFrame = false;
+    lastHud = hud;
+    show(s);
   }
 
-  if (result == PLAY_CONTINUE) {
-    result = PLAY_DONE;
-    if (sound) {                     // let the tail of the audio play
-      audioEof = true;
-      uint32_t t = millis();
-      while (!xStreamBufferIsEmpty(audioSB) && millis() - t < 3000) delay(5);
-      delay(dmaDrainMs());
-    }
+  if (finished && !stopRequested && !skipDelta && avi.hasAudio && !paused) {
+    uint32_t t = millis();             // let the tail of the audio play
+    while (!(xStreamBufferIsEmpty(audioSB) && audioStarved) && millis() - t < 3000) delay(5);
+    delay(80);
   }
-  audioStop();
+  stopPipeline();
   displayWaitIdle();
-  avi.close();
-  Serial.printf("%s: %lu shown, %lu dropped\n", path.c_str(),
-                (unsigned long)shown, (unsigned long)dropped);
+  avi.close();                         // the only close, after decoding ended
+  PlayResult result = requested(finished);
+  resumePut(path, result == PLAY_DONE ? 0 : posMs, durMs);
   return result;
 }
 
 // --------------------------------------------------------------------- wav
-static void wavLine(int y, const char *text, uint16_t color) {
-  gfx->setTextSize(2);
-  gfx->setTextColor(color, C_BLACK);     // opaque: no flicker on redraw
-  gfx->setCursor(10, y);
-  gfx->printf("%-25.25s", text);
-}
-
-static void wavStatus(uint32_t elapsed, uint32_t total, bool paused) {
-  char t[32];
-  snprintf(t, sizeof(t), "%lu:%02lu / %lu:%02lu", (unsigned long)(elapsed / 60),
-           (unsigned long)(elapsed % 60), (unsigned long)(total / 60),
-           (unsigned long)(total % 60));
-  wavLine(112, t, C_WHITE);
-  int w = total ? (int)((uint64_t)elapsed * 300 / total) : 0;
-  gfx->fillRect(10, 138, w, 6, C_GREEN);
-  gfx->fillRect(10 + w, 138, 300 - w, 6, C_GRAY);
-  snprintf(t, sizeof(t), "Volume     %d%%", volumeShown());
-  wavLine(160, t, C_WHITE);
-  snprintf(t, sizeof(t), "Brightness %d%%", brightShown());
-  wavLine(184, t, C_WHITE);
-  wavLine(214, paused ? "PAUSED" : "", C_YELLOW);
+// Offset of the first sample. WavFile has already validated the file.
+static off_t wavDataStart(int fd) {
+  uint8_t h[8];
+  off_t at = 12;
+  while (lseek(fd, at, SEEK_SET) >= 0 && ::read(fd, h, 8) == 8) {
+    if (!memcmp(h, "data", 4)) return at + 8;
+    uint32_t size = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
+    at += 8 + size + (size & 1);
+  }
+  return -1;
 }
 
 static PlayResult playWav(const std::string &path, const char *name) {
-  if (!wav.open(path.c_str())) {
-    wav.close();
+  WavFile info;
+  bool ok = info.open(path.c_str());
+  info.close();
+  int fd = ok ? ::open(path.c_str(), O_RDONLY) : -1;
+  off_t data = fd >= 0 ? wavDataStart(fd) : -1;
+  if (data < 0) {
+    if (fd >= 0) ::close(fd);
     message("Unsupported WAV", "Need 16-bit PCM");
     return PLAY_BAD;
   }
-  const uint32_t bytesPerSec = wav.rate * wav.channels * 2;
-  const uint32_t total = wav.dataBytes / bytesPerSec;
-  audioPrepare(wav.rate, wav.channels);
+  const uint32_t frameBytes = info.channels * 2;
+  const uint32_t bytesPerSec = info.rate * frameBytes;
+  const uint32_t durMs = (uint32_t)((uint64_t)info.dataBytes * 1000 / bytesPerSec);
+  startRequests();
 
   gfx->fillScreen(C_BLACK);
-  wavLine(14, "Now playing", C_GREEN);
+  gfx->setTextSize(2);
+  gfx->setTextColor(C_GREEN);
+  gfx->setCursor(10, 60);
+  gfx->print("Now playing");
   gfx->setTextColor(C_WHITE);
   size_t len = strlen(name);
-  for (size_t i = 0, row = 0; i < len && row < 3; i += 25, row++) {
-    gfx->setCursor(10, 40 + row * 20);
+  for (size_t i = 0, row = 0; i < len && row < 4; i += 25, row++) {
+    gfx->setCursor(10, 90 + row * 20);
     gfx->printf("%.25s", name + i);
   }
 
-  audioRun = true;
-  PlayResult result = PLAY_CONTINUE;
-  bool paused = false, redraw = true;
+  uint32_t offset = 0, from = 0;       // bytes read / position playback began
   size_t have = 0, sent = 0;
-  uint32_t lastDraw = 0, shownSec = 0, eofAt = 0;
+  auto jump = [&](uint32_t ms) {
+    audioStop();
+    audioPrepare(info.rate, info.channels);
+    uint64_t at = (uint64_t)ms * bytesPerSec / 1000;
+    if (at > info.dataBytes) at = info.dataBytes;
+    offset = from = (uint32_t)(at - at % frameBytes);
+    lseek(fd, data + offset, SEEK_SET);
+    have = sent = 0;
+    audioRun = true;
+  };
+  jump(resumeGet(path));
 
-  while (result == PLAY_CONTINUE) {
-    uint16_t k = pollInput();
-    result = actionFor(k);
-    if (k & (PAD_CROSS | PAD_START)) {
-      paused = !paused;
-      audioPause(paused);
-      redraw = true;
+  uint32_t posMs = 0, emptyAt = 0;
+  bool finished = false, fresh = true;
+  Hud lastHud = {};
+
+  while (!stopRequested && !skipDelta && !finished) {
+    posMs = (uint32_t)((uint64_t)from * 1000 / bytesPerSec +
+                       (uint64_t)audioConsumed * 1000 / info.rate);
+    playbackKeys(pollInput());
+    if (usbLost(path)) stopRequested = true;
+    if (stopRequested || skipDelta) break;
+    if (seekDeltaMs) {
+      int64_t target = (int64_t)posMs + seekDeltaMs;
+      seekDeltaMs = 0;
+      if (target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
+      jump(target > 0 ? (uint32_t)target : 0);
+      emptyAt = 0;
+      continue;
     }
-    if (adjustLevels(k)) redraw = true;
-    if (storageUsbRemoved() && path.rfind("/usb", 0) == 0) result = PLAY_STOP;
-    if (result != PLAY_CONTINUE) break;
 
-    if (paused) {
-      delay(10);
-    } else if (!eofAt) {
-      if (sent == have) {
-        have = wav.read(ioBuf, WAV_CHUNK);
-        sent = 0;
-        if (!have) { audioEof = true; eofAt = millis() | 1; }
-      }
-      if (sent < have)
-        sent += xStreamBufferSend(audioSB, ioBuf + sent, have - sent, pdMS_TO_TICKS(10));
+    Hud hud = makeHud(name, posMs, durMs, true);     // always visible for audio
+    if (!sameHud(hud, lastHud)) {
+      Shot s = {};
+      s.fb = -1;
+      s.hud = hud;
+      s.fresh = fresh;
+      fresh = false;
+      show(s);
+      lastHud = hud;
+    }
+
+    if (sent == have && offset < info.dataBytes) {
+      size_t want = min((uint32_t)WAV_CHUNK, info.dataBytes - offset);
+      ssize_t r = ::read(fd, ioBuf, want);
+      have = r > 0 ? r : 0;
+      sent = 0;
+      offset = r > 0 ? offset + r : info.dataBytes;
+    }
+    if (sent < have) {
+      sent += xStreamBufferSend(audioSB, ioBuf + sent, have - sent, pdMS_TO_TICKS(10));
     } else {
-      if (!xStreamBufferIsEmpty(audioSB)) eofAt = millis() | 1;
-      else if (millis() - eofAt > dmaDrainMs()) result = PLAY_DONE;
-      delay(10);
-    }
-
-    uint32_t sec = (uint32_t)(samplesFed() / audioRate);
-    if (redraw || (sec != shownSec && millis() - lastDraw > 250)) {
-      wavStatus(sec < total ? sec : total, total, paused);
-      shownSec = sec;
-      lastDraw = millis();
-      redraw = false;
+      if (offset >= info.dataBytes && !paused && xStreamBufferIsEmpty(audioSB) && audioStarved) {
+        if (!emptyAt) emptyAt = millis() | 1;
+        else if (millis() - emptyAt > 80) finished = true;
+      }
+      delay(5);
     }
   }
   audioStop();
-  wav.close();
+  displayWaitIdle();
+  ::close(fd);
+  PlayResult result = requested(finished);
+  resumePut(path, result == PLAY_DONE ? 0 : posMs, durMs);
   return result;
 }
 
@@ -728,9 +850,10 @@ static void drawHeader() {
     if (slash != std::string::npos) path = cwd.substr(slash);
   }
   if (path.size() > 26) path = "~" + path.substr(path.size() - 25);
-  char line[54];
-  snprintf(line, sizeof(line), "%-4s %-26s VOL%3d%% BL%3d%%", src, path.c_str(),
-           volumeShown(), brightShown());
+  char line[54], vol[10];
+  volumeText(vol, sizeof(vol));
+  snprintf(line, sizeof(line), "%-4s %-26s %s BL%3d%%", src, path.c_str(), vol,
+           brightShown());
   gfx->fillRect(0, 0, 320, 24, C_NAVY);
   gfx->setTextSize(1);
   gfx->setTextColor(C_WHITE);
@@ -819,8 +942,18 @@ static int nextFile(int from, int dir, bool wrap) {
   return -1;
 }
 
+// A random other file in the folder.
+static int shuffleFile(int from) {
+  std::vector<int> others;
+  for (int i = 0; i < (int)entries.size(); i++)
+    if (entries[i].type == E_FILE && i != from) others.push_back(i);
+  return others.empty() ? from : others[esp_random() % others.size()];
+}
+
 static void playFrom(int row) {
-  int dir = 1;
+  int dir = 1, bad = 0, files = 0;
+  for (const auto &e : entries) files += e.type == E_FILE;
+
   while (row >= 0) {
     sel = row;
     if (cwd.rfind("/usb", 0) == 0 && storageUsbRemoved()) break;
@@ -829,17 +962,21 @@ static void playFrom(int row) {
     PlayResult r = hasExt(name.c_str(), ".wav") ? playWav(path, name.c_str())
                                                 : playAvi(path, name.c_str());
     if (r == PLAY_BAD) {
-      PlayResult a = actionFor(waitMs(2500));
-      if (a == PLAY_STOP) break;
-      if (a == PLAY_NEXT) dir = 1;
-      if (a == PLAY_PREV) dir = -1;
-      row = nextFile(row, dir, false);
-    } else if (r == PLAY_NEXT || r == PLAY_PREV) {
+      uint16_t k = waitMs(2500);
+      if ((k & (PAD_CIRCLE | PAD_SQUARE)) || ++bad >= files) break;
+      if (k & PAD_R1) dir = 1;
+      if (k & PAD_L1) dir = -1;
+      row = nextFile(row, dir, true);
+      continue;
+    }
+    bad = 0;
+    if (r == PLAY_NEXT || r == PLAY_PREV) {
       dir = r == PLAY_NEXT ? 1 : -1;
       row = nextFile(row, dir, true);
     } else if (r == PLAY_DONE) {
       dir = 1;
-      row = nextFile(row, dir, false);           // stop after the last file
+      if (playMode == MODE_ALL) row = nextFile(row, dir, true);
+      else if (playMode == MODE_SHUFFLE) row = shuffleFile(row);
     } else {
       break;
     }
@@ -910,10 +1047,10 @@ void setup() {
   jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
   cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
   if (jpeg_dec_open(&cfg, &jpeg) != JPEG_ERR_OK) fatal("JPEG decoder");
-  if (!audioOpen(22050)) fatal("I2S");
+  if (!audioOpen()) fatal("I2S");
 
   xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(displayTask, "display", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(displayTask, "display", 6144, nullptr, 2, nullptr, 0);
 
   message("Checking SD card", "and USB drive...");
   storageBegin(3000);
@@ -924,7 +1061,8 @@ void setup() {
 void loop() {
   if (storagePoll()) {
     if (autoPick) startScreen();
-    else if (cwd.rfind("/usb", 0) == 0 && !storageMounted(DRIVE_USB)) loadRoot();
+    else if ((cwd.rfind("/usb", 0) == 0 && !storageMounted(DRIVE_USB)) ||
+             (cwd.rfind("/sd", 0) == 0 && !storageMounted(DRIVE_SD))) loadRoot();
     drawBrowser();
   }
 
@@ -941,7 +1079,7 @@ void loop() {
     if (k & PAD_L1)   sel = max(0, sel - ROWS);
     if (k & PAD_R1)   sel = min(n - 1, sel + ROWS);
   }
-  if (k & (PAD_R2 | PAD_L2)) { adjustLevels(k & (PAD_R2 | PAD_L2)); drawHeader(); }
+  if (k & (PAD_R2 | PAD_L2)) { adjustBrightness(k); drawHeader(); }
   if (sel != old) {
     if (sel / ROWS != old / ROWS) drawBrowser();
     else { drawRow(old); drawRow(sel); }

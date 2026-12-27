@@ -83,8 +83,24 @@ static bool mountUsb(uint8_t addr) {
   return true;
 }
 
+// A pulled card stays "mounted" until something reads it, so probe sector 0.
+static bool sdVanished() {
+  static uint32_t last = 0;
+  static uint8_t fails = 0;
+  static uint8_t sector[512];
+  if (!sdMounted || millis() - last < 2000) return false;
+  last = millis();
+  if (SD.readRAW(sector, 0)) { fails = 0; return false; }
+  if (++fails < 2) return false;
+  fails = 0;
+  SD.end();
+  sdSPI.end();
+  sdMounted = false;
+  return true;
+}
+
 bool storagePoll() {
-  bool changed = false;
+  bool changed = sdVanished();
   if (usbGone) {
     usbGone = false;
     changed = mscVfs != nullptr;
