@@ -31,15 +31,19 @@ app again in your boot menu. If the menu does not list aviplayer, flash
 ## Controls
 | | Browser | Playback |
 |---|---|---|
-| Up / Down | move | volume (0-150%) |
-| Left / Right | | previous / next file |
+| Up / Down (or left stick) | move | volume (0-150%) |
+| Left / Right (or left stick) | | seek -10 s / +10 s |
 | L1 / R1 | page up / down | previous / next file |
 | L2 / R2 | brightness | brightness |
 | Cross / Start | open / play | pause / resume |
 | Circle | up one level | stop |
-| Triangle | up one level | |
 | Square | | stop |
+| Triangle | up one level | ALL / REPEAT 1 / SHUFFLE |
+| Select (tap) | | mute |
+| L3 / R3 | | speed 1.0x / 1.25x / 1.5x (pitch rises) |
 
+The stick needs the controller's Analog mode (red LED on a DualShock).
+ALL loops the folder. Resume positions (last 16 files) are kept in RAM only.
 Start+Select+L1+R1, or holding BOOT 1.5 s, returns to `boot-menu`.
 Tapping BOOT during playback skips to the next file.
 
