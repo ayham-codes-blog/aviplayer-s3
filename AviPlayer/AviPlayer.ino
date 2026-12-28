@@ -15,7 +15,6 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <errno.h>
 #include <math.h>
 #include <algorithm>
 #include <vector>
@@ -27,8 +26,6 @@
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
-#include "esp_system.h"
-#include "esp_attr.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_jpeg_dec.h"
@@ -275,11 +272,10 @@ static volatile int speedPct = 100;        // 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
 // Video picture mode: per-channel tone tables applied to decoded frames.
-// One table set per position of a 2x2 Bayer cell, entries already shifted into
-// place: 4 x (32 + 64 + 32) x 2 bytes = 1 KB.
+// 32 + 64 + 32 entries, already shifted into place = 256 bytes.
 enum { PIC_STD, PIC_SOFT, PIC_VIVID, PIC_MODES };
 static uint8_t picMode = PIC_STD;
-static uint16_t lutR[4][32], lutG[4][64], lutB[4][32];
+static uint16_t lutR[32], lutG[64], lutB[32];
 static bool picAsked = false;              // Select+Triangle or the V key
 static bool videoActive = false;
 static uint32_t hudRate = 0;               // file sample rate, 0 = no sound
@@ -326,140 +322,29 @@ struct MediaClock {
   }
 };
 
-// ------------------------------------------------------------- breadcrumbs
-// The last step of opening a folder, kept in RTC RAM: it survives a panic,
-// watchdog or software reset and costs no flash. Read and cleared at boot.
-// This block stays below the first function so generated prototypes are fine.
-enum {
-  CR_NONE, CR_MOUNT, CR_SCAN, CR_OPEN, CR_SD_RETRY, CR_OPENDIR, CR_READDIR,
-  CR_CLOSEDIR, CR_COMMIT, CR_TWINS, CR_SORT, CR_DATES, CR_HEADER, CR_ROW,
-  CR_ROW_STAT, CR_ROW_RESUME, CR_ROW_FIT, CR_ROW_DRAW, CR_FOOTER, CR_BLIT,
-  CR_SHOWN, CR_POLL, CR_IDLE, CR_COUNT
-};
-static const char *const CR_TEXT[CR_COUNT] = {
-  "none", "mounting drives", "looking for media", "open selected", "SD retry",
-  "opendir", "readdir", "closedir", "new list in place", "twin names",
-  "sorting", "reading dates", "draw header", "row start", "row file size",
-  "row resume lookup", "row fit name", "row draw name", "draw footer",
-  "send to screen", "list shown", "drive poll", "idle or later"
-};
-#define CR_MAGIC   0x43524231UL
-#define CR_HANG_US (15 * 1000000ULL)   // no new step for this long = hung
-struct CrumbBox {
-  uint32_t magic, step, check;         // check = ~step
-  int32_t row;
-  uint32_t heap, stack;                // lowest free bytes seen
-  uint8_t busy, autoEnter, hung;
-  char path[48], item[40];
-};
-static RTC_NOINIT_ATTR CrumbBox crumbBox;
-static esp_timer_handle_t crumbTimer = nullptr;
-static int crumbDepth = 0;
-static bool safeBoot = false;          // last run crashed: stay on ROOT
-
-// keeps the end of a long string
-static void crumbCopy(char *out, size_t cap, const char *in) {
-  const size_t n = strlen(in);
-  if (n >= cap) in += n - (cap - 1);
-  size_t i = 0;
-  for (; i + 1 < cap && in[i]; i++)
-    out[i] = (uint8_t)in[i] >= 32 && (uint8_t)in[i] < 127 ? in[i] : '?';
-  out[i] = 0;
-}
-
-static void crumb(int step, const char *item = nullptr, int row = -1) {
-  crumbBox.step = step;
-  crumbBox.check = ~(uint32_t)step;
-  crumbBox.row = row;
-  if (item) crumbCopy(crumbBox.item, sizeof(crumbBox.item), item);
-  const uint32_t heap = esp_get_free_heap_size();
-  const uint32_t stack = uxTaskGetStackHighWaterMark(nullptr);
-  if (heap < crumbBox.heap) crumbBox.heap = heap;
-  if (stack < crumbBox.stack) crumbBox.stack = stack;
-  if (crumbDepth && crumbTimer) esp_timer_restart(crumbTimer, CR_HANG_US);
-}
-
-static void crumbClear() {
-  memset(&crumbBox, 0, sizeof(crumbBox));
-  crumbBox.magic = CR_MAGIC;
-  crumbBox.check = ~0UL;
-  crumbBox.heap = crumbBox.stack = UINT32_MAX;
-}
-
-static void crumbHung(void *) {
-  crumbBox.hung = 1;
-  abort();                             // panic reset: RTC RAM is kept
-}
-
-// Covers one folder open. A hang inside it forces a reset.
-struct CrumbTrail {
-  CrumbTrail() {
-    if (crumbDepth++) return;
-    crumbBox.busy = 1;
-    crumbBox.heap = crumbBox.stack = UINT32_MAX;
-    if (crumbTimer) esp_timer_start_once(crumbTimer, CR_HANG_US);
-  }
-  ~CrumbTrail() {
-    if (--crumbDepth) return;
-    if (crumbTimer) esp_timer_stop(crumbTimer);
-    crumbBox.busy = 0;
-    crumbBox.autoEnter = 0;
-  }
-};
-
-static const char *resetText(esp_reset_reason_t r) {
-  switch (r) {
-    case ESP_RST_POWERON:  return "power on / EN";
-    case ESP_RST_SW:       return "software";
-    case ESP_RST_PANIC:    return "PANIC";
-    case ESP_RST_INT_WDT:  return "INTERRUPT WDT";
-    case ESP_RST_TASK_WDT: return "TASK WDT";
-    case ESP_RST_WDT:      return "OTHER WDT";
-    case ESP_RST_BROWNOUT: return "BROWNOUT";
-    default:               return "other";
-  }
-}
-
 // ------------------------------------------------------------ picture modes
 static float toneCurve(float x) {
-  if (picMode == PIC_SOFT) {         // lifted toe, rolled-off shoulder
-    static const uint8_t in[] = {0, 8, 32, 64, 128, 192, 224, 255};
-    static const uint8_t out[] = {22, 30, 50, 76, 132, 188, 212, 232};
-    const float v = x * 255.0f;
-    int i = 0;
-    while (i < 6 && v > in[i + 1]) i++;
-    return (out[i] + (v - in[i]) * (out[i + 1] - out[i]) / (in[i + 1] - in[i])) / 255.0f;
+  if (picMode == PIC_SOFT) {         // lift shadows, hold back highlights
+    x += 0.08f * x * (1.0f - x);
+    return (16.0f + 219.0f * x) / 255.0f;
   }
   if (picMode == PIC_VIVID) return x + 0.5f * (x * x * (3.0f - 2.0f * x) - x);
   return x;
 }
 
 static void buildPicLut() {
-  static const float th[4] = {0.125f, 0.625f, 0.875f, 0.375f};
-  for (int k = 0; k < 4; k++) {
-    for (int i = 0; i < 64; i++)
-      lutG[k][i] = (uint16_t)min(63, (int)(toneCurve(i / 63.0f) * 63.0f + th[k])) << 5;
-    for (int i = 0; i < 32; i++) {
-      const uint16_t v = min(31, (int)(toneCurve(i / 31.0f) * 31.0f + th[k]));
-      lutR[k][i] = v << 11;
-      lutB[k][i] = v;
-    }
+  for (int i = 0; i < 64; i++) lutG[i] = (uint16_t)(toneCurve(i / 63.0f) * 63.0f + 0.5f) << 5;
+  for (int i = 0; i < 32; i++) {
+    const uint16_t v = (uint16_t)(toneCurve(i / 31.0f) * 31.0f + 0.5f);
+    lutR[i] = v << 11;
+    lutB[i] = v;
   }
 }
 
-static inline uint16_t picPixel(uint32_t c, int k) {
-  return lutR[k][c >> 11] | lutG[k][(c >> 5) & 63] | lutB[k][c & 31];
-}
-
-static void __attribute__((optimize("O2"))) applyPicLut(uint16_t *px, int w, int h) {
-  for (int y = 0; y < h; y++, px += w) {
-    const int k = (y & 1) * 2;
-    int x = 0;
-    for (; x + 1 < w; x += 2) {
-      px[x] = picPixel(px[x], k);
-      px[x + 1] = picPixel(px[x + 1], k + 1);
-    }
-    if (x < w) px[x] = picPixel(px[x], k);
+static void __attribute__((optimize("O2"))) applyPicLut(uint16_t *px, size_t n) {
+  for (uint16_t *end = px + n; px < end; px++) {
+    const uint32_t c = *px;
+    *px = lutR[c >> 11] | lutG[(c >> 5) & 63] | lutB[c & 31];
   }
 }
 
@@ -654,10 +539,8 @@ static void backToMenu() {
   saveLive();                        // leaving counts as Stop
   if (ringDirty) ringSave();
   savePrefs();
-  if (esp_ota_set_boot_partition(p) == ESP_OK) {
-    crumbBox.busy = 0;
+  if (esp_ota_set_boot_partition(p) == ESP_OK)
     esp_restart();                   // no drawing: display task may be busy
-  }
 }
 
 // Newly pressed buttons. Also handles the boot-menu combo and the BOOT button
@@ -857,12 +740,8 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   else if (hudRate)
     snprintf(rate, sizeof(rate), "%luHz", (unsigned long)hudRate);
   static const char *const pics[] = {"STD", "SOFT", "VIVID"};
-  char pic[12] = "";
-  if (videoActive) snprintf(pic, sizeof(pic), "PIC: %s", pics[picMode]);
-  const int len = snprintf(h.l2, sizeof(h.l2), "%s BL%3d%% %-5s %-8s %s", vol, brightShown(),
-                           speed, modes[playMode], pic);
-  if (*rate && len + 1 + (int)strlen(rate) <= 52)
-    snprintf(h.l2 + len, sizeof(h.l2) - len, " %s", rate);
+  snprintf(h.l2, sizeof(h.l2), "%s BL%3d%% %-5s %-8s %-5s %s", vol, brightShown(), speed,
+           modes[playMode], videoActive ? pics[picMode] : "", rate);
   if (durMs && posMs > durMs) posMs = durMs;
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
@@ -1405,7 +1284,7 @@ static bool decode(const Frame &f, int target, Shot &s) {
   s.fb = target;
   s.w = info.width;
   s.h = info.height;
-  if (picMode != PIC_STD) applyPicLut(fb[target], info.width, info.height);
+  if (picMode != PIC_STD) applyPicLut(fb[target], (size_t)info.width * info.height);
   s.x = (gfx->width() - s.w) / 2;
   s.y = (gfx->height() - s.h) / 2;
   return true;
@@ -4034,7 +3913,8 @@ static void sizeText(char *out, size_t cap, uint64_t b) {
   else snprintf(out, cap, "%.1fGB", b / 1073741824.0);
 }
 
-// Cached: asked again only after a new mount or a write.
+// Measures if there is no current number. This can be slow on a big drive, so
+// only Properties / Info, Paste and Delete call it.
 static const Space &spaceOf(Drive d) {
   Space &s = space[d];
   if (!s.valid || s.gen != storageGeneration(d)) {
@@ -4044,7 +3924,7 @@ static const Space &spaceOf(Drive d) {
   return s;
 }
 
-// Media only: decides where the player opens at boot.
+// Media only: for the "No media" note on ROOT.
 static bool playable(const char *n) {
   const FileKind k = kindOf(n);
   return k == K_AV || k == K_IMG || k == K_CBZ;
@@ -4072,22 +3952,23 @@ static std::string playableDir(Drive d) {
   return "";
 }
 
-static Repeat scroll = {0, 0};           // held up / down in the list
-static uint16_t heldBack = 0;            // Back pressed while a folder was loading
-static bool latching = false;
-
-// The pad is only polled, so a short tap during slow card work would be lost.
-static void latchBack() {
-  if (latching) heldBack |= pollInput() & (PAD_CIRCLE | PAD_SQUARE);
+// The last measurement for this mount, or null. Never touches the drive.
+static const Space *cachedSpace(Drive d) {
+  const Space &s = space[d];
+  return s.valid && s.gen == storageGeneration(d) ? &s : nullptr;
 }
 
-static void loadRoot() {
+static void drawBrowser();
+
+// ROOT and loadDir() are the only two places the listing changes. Each sets the
+// path, rows and cursor together, then repaints.
+static void loadRoot(int pick = 0) {
   cwd = "";
   marks.clear();                     // marks do not survive leaving a drive
   dragging = false;
-  listCut = false;
   entries = {{"[SD]", E_DRIVE, 0, 0, false}, {"[USB]", E_DRIVE, 0, 0, false}};
-  sel = 0;
+  sel = pick;                        // the scroll position follows sel
+  drawBrowser();
 }
 
 // stat() searches the folder for each name, so this is done only for date sort.
@@ -4097,7 +3978,6 @@ static void loadTimes() {
   for (size_t i = 0; i < entries.size(); i++) {
     Entry &e = entries[i];
     struct stat st;
-    crumb(CR_DATES, e.name.c_str(), (int)i);
     if (e.type != E_UP && stat((cwd + "/" + e.name).c_str(), &st) == 0) {
       e.mtime = (uint32_t)st.st_mtime;
       e.size = (uint32_t)st.st_size;
@@ -4124,7 +4004,6 @@ static void sortEntries() {
     else if (sortKey == S_TYPE) c = strcasecmp(extOf(a), extOf(b));
     if (c) return sortDesc ? c > 0 : c < 0;
     c = strcasecmp(a.name.c_str(), b.name.c_str());
-    if (!c) return a.twin < b.twin;  // "#2" stays after the first
     return sortKey == S_NAME && sortDesc ? c > 0 : c < 0;    // ties: A to Z
   });
 }
@@ -4151,8 +4030,8 @@ static std::u16string lookOf(const std::string &name) {
   return out;
 }
 
-// FAT ignores case, so names that differ only in case are one path. Those rows
-// are hidden unless "Show all files" is on. Rows that look alike get a number.
+// FAT ignores case, so two rows that differ only in case are one path: keep one.
+// Different names that still draw the same get a number.
 static void markTwins() {
   std::vector<std::u16string> looks;
   looks.reserve(entries.size());
@@ -4161,12 +4040,11 @@ static void markTwins() {
     const std::u16string look = lookOf(entries[i].name);
     bool same = false;
     uint8_t twin = 0;
-    for (size_t j = 1; j < kept; j++) {
-      const bool path = !strcasecmp(entries[j].name.c_str(), entries[i].name.c_str());
-      same |= path;
-      if ((path || (looks[j] == look && entries[j].type == entries[i].type)) && twin < 98) twin++;
+    for (size_t j = 1; j < kept && !same; j++) {
+      if (!strcasecmp(entries[j].name.c_str(), entries[i].name.c_str())) same = true;
+      else if (looks[j] == look && entries[j].type == entries[i].type && twin < 98) twin++;
     }
-    if (same && !showAllFiles) continue;
+    if (same) continue;
     if (kept != i) entries[kept] = entries[i];
     entries[kept].twin = twin;
     looks.push_back(look);
@@ -4175,58 +4053,42 @@ static void markTwins() {
   entries.resize(kept);
 }
 
-// True if more than one listed row leads to this path.
-static bool sharedPath(const std::string &path) {
-  if (path.compare(0, path.rfind('/'), cwd) != 0) return false;   // another folder
-  const char *leaf = path.c_str() + path.rfind('/') + 1;
-  int rows = 0;
-  for (const Entry &e : entries) rows += !strcasecmp(e.name.c_str(), leaf);
-  return rows > 1;
-}
-
-// On failure nothing changes: the old path and its list stay together.
-static bool loadDir(const std::string &dir) {
-  crumbCopy(crumbBox.path, sizeof(crumbBox.path), dir.c_str());
-  crumb(CR_OPENDIR, "");
+// Reads `dir` from disk and shows it. The cursor goes to the row named `pick`,
+// else to row `fallback`, else to the first item. If the folder cannot be opened
+// nothing changes. `pick` is a copy because it may name a row being replaced.
+static bool loadDir(const std::string &dir, const std::string pick = "", int fallback = -1) {
   DIR *d = opendir(dir.c_str());
   if (!d) return false;
-  std::vector<Entry> list;
-  list.push_back({"..", E_UP, 0, 0, false});
+  std::vector<Entry> fresh;
   bool cut = false;
-  int err = 0;
+  fresh.push_back({"..", E_UP, 0, 0, false});
   for (;;) {
-    crumb(CR_READDIR, nullptr, (int)list.size());
-    errno = 0;
     dirent *e = readdir(d);
-    if (!e) { err = errno; break; }
+    if (!e) break;
     const char *n = e->d_name;
-    crumb(CR_READDIR, n, (int)list.size());
     if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
     const bool isDir = e->d_type == DT_DIR;
     if (!isDir && !showAllFiles && kindOf(n) == K_NONE && !leftover(n)) continue;
-    if (list.size() >= MAX_ENTRIES) { cut = true; break; }
-    list.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
-    if (list.size() % 8 == 0) latchBack();
+    if (fresh.size() >= MAX_ENTRIES) { cut = true; break; }
+    fresh.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
   }
-  crumb(CR_CLOSEDIR);
   closedir(d);
-  Serial.printf("dir %s: %u rows, error %d\n", dir.c_str(), (unsigned)list.size() - 1, err);
-  if (err) return false;
+
   if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
-  // Path, rows and cursor change together; the caller then repaints it all.
-  crumb(CR_COMMIT);
   cwd = dir;
-  sel = 0;
   cwdGen = storageGeneration(driveOfPath(dir));
-  dragging = false;                  // row numbers are about to change
-  entries.swap(list);
-  timesLoaded = false;
+  entries.swap(fresh);
   listCut = cut;
-  crumb(CR_TWINS);
+  timesLoaded = false;
+  dragging = false;                  // row numbers have changed
+  dragRows.clear();
   markTwins();
-  crumb(CR_SORT);
   sortEntries();
-  sel = entries.size() > 1 ? 1 : 0;
+  const int n = entries.size();
+  sel = fallback >= 0 ? min(fallback, n - 1) : n > 1 ? 1 : 0;
+  for (int i = 0; i < n; i++)
+    if (entries[i].name == pick) sel = i;
+  drawBrowser();
   return true;
 }
 
@@ -4277,21 +4139,21 @@ static void composeDrive(int i) {
   uint16_t color = i == 0 ? T_OK : T_ACC;
   int fill = 0;
   if (up) {
-    const Space &s = spaceOf((Drive)i);
-    if (s.valid && s.total) {
+    const Space *s = cachedSpace((Drive)i);
+    if (s && s->total) {
       char a[16], b[16];
-      spaceText(a, sizeof(a), s.freeBytes);
-      spaceText(b, sizeof(b), s.total);
+      spaceText(a, sizeof(a), s->freeBytes);
+      spaceText(b, sizeof(b), s->total);
       snprintf(line, sizeof(line), "%s free of %s", a, b);
-      const uint64_t used = s.total > s.freeBytes ? s.total - s.freeBytes : 0;
-      const unsigned pct = (unsigned)(used * 100 / s.total);
+      const uint64_t used = s->total > s->freeBytes ? s->total - s->freeBytes : 0;
+      const unsigned pct = (unsigned)(used * 100 / s->total);
       if (pct >= 95) color = 0xF800;
       else if (pct >= 85) color = C_ORANGE;
-      fill = (int)(used * 300 / s.total);
+      fill = (int)(used * 300 / s->total);
       if (used && !fill) fill = 1;
       snprintf(pctText, sizeof(pctText), "%u%% used", pct);
     } else {
-      snprintf(line, sizeof(line), "mounted, space unknown");
+      snprintf(line, sizeof(line), "Mounted. Free space: START > Properties");
     }
   }
   cvGlyphs(c, 310 - (int)strlen(pctText) * 6, y + 7, pctText, color);
@@ -4321,7 +4183,6 @@ static bool composeRow(int i) {
   int row = i - (sel / ROWS) * ROWS;
   if (row < 0 || row >= ROWS || i >= (int)entries.size()) return false;
   Entry &e = entries[i];
-  crumb(CR_ROW, e.name.c_str(), i);
   std::string label = e.name;
   if (e.type == E_DIR) label += "/";
   // From the resume ring: time left, book line or comic page.
@@ -4330,11 +4191,9 @@ static bool composeRow(int i) {
   if (ring.count && (kind == K_AV || kind == K_TXT || kind == K_CBZ)) {
     const std::string path = cwd + "/" + e.name;
     if (!e.sized) {                  // one stat per row, then cached
-      crumb(CR_ROW_STAT, nullptr, i);
       e.size = fileSizeOf(path);
       e.sized = true;
     }
-    crumb(CR_ROW_RESUME, nullptr, i);
     const ResumeEntry *r = ringFind(resumeKey(path, e.size));
     if (r && kind == K_AV && r->totalSec > r->elapsedSec) {
       char t[12];
@@ -4346,11 +4205,10 @@ static bool composeRow(int i) {
       snprintf(badge, sizeof(badge), "p%lu", (unsigned long)r->pageIndex + 1);
     }
   }
-  if (e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
+  if (!badge[0] && e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
   const int badgeW = strlen(badge) * 6;
   const int edge = (int)entries.size() > ROWS ? 316 : 320;     // scroll bar
   // the end is kept, so episode numbers and extensions stay readable
-  crumb(CR_ROW_FIT, nullptr, i);
   label = fitText(label, badgeW ? edge - 12 - badgeW - 12 : edge - 12, true, 6);
 
   int y = LIST_Y + row * ROW_H;
@@ -4370,7 +4228,6 @@ static bool composeRow(int i) {
       cvFill(c, k & 1 ? edge - 3 : 1, k & 2 ? y + ROW_H - 1 : y, 1, 1, T_BG);
   }
   if (on || marked) cvFill(c, 1, y + 2, 3, ROW_H - 4, marked ? T_OK : T_ACC);
-  crumb(CR_ROW_DRAW, nullptr, i);
   cvUtf8(c, 8, y, label, fg, true);
   if (badgeW) {                                    // resume position, as a badge
     cvFill(c, edge - badgeW - 10, y + 2, badgeW + 6, ROW_H - 4, on ? T_BG : T_BAR);
@@ -4440,15 +4297,10 @@ static void drawFooter() {
 // The whole browser screen into fb[0], without showing it.
 static void composeBrowser() {
   cvFill(screenCv(), 0, 0, SCR_W, SCR_H, T_BG);
-  crumb(CR_HEADER);
   composeHeader();
   const int first = (sel / ROWS) * ROWS;
-  for (int i = first; i < first + ROWS; i++) {
-    composeRow(i);
-    latchBack();
-  }
+  for (int i = first; i < first + ROWS; i++) composeRow(i);
   composeScroll(LIST_Y, LIST_Y + ROWS * ROW_H);
-  crumb(CR_FOOTER);
   composeFooter();
 }
 
@@ -4458,92 +4310,24 @@ static void drawBrowser() {
   if (cwd.empty()) {
     if (!storageMounted(DRIVE_SD) && !storageMounted(DRIVE_USB))
       footNote = "No SD or USB drive found";
-    else if (!safeBoot && playableDir(DRIVE_SD).empty() && playableDir(DRIVE_USB).empty())
+    else if (playableDir(DRIVE_SD).empty() && playableDir(DRIVE_USB).empty())
       footNote = "No media in /videos or /";
   } else if (entries.size() <= 1) {
     footNote = "No folders or files here";
   }
-  if (cwd.empty() && safeBoot) footNote = "Safe start: last run crashed";
   composeBrowser();
-  crumb(CR_BLIT);
   blit(0, SCR_H);
-  crumb(CR_SHOWN);
-}
-
-// Open straight into the only drive that has something to play, and draw it.
-// After a crash, stay on ROOT so this cannot boot-loop.
-static void startScreen() {
-  if (!safeBoot) {
-    CrumbTrail trail;
-    crumbBox.autoEnter = 1;
-    crumb(CR_SCAN, "");
-    const std::string sd = playableDir(DRIVE_SD), usb = playableDir(DRIVE_USB);
-    if (sd.empty() != usb.empty() && loadDir(sd.empty() ? usb : sd)) {
-      drawBrowser();
-      return;
-    }
-  }
-  loadRoot();
-  drawBrowser();
-}
-
-// A timed note in the footer. It never blocks, so Back still works under it.
-static void flashNote(const char *text) {
-  footNote = text;
-  noteUntil = (millis() + 2000) | 1;
-  drawFooter();
-}
-
-// A held direction must not move at once in the new list.
-static void settleScroll() {
-  scroll.last = heldVertical(64);
-  scroll.next = millis() + 350;
-}
-
-// Every folder change made while browsing: load, place the cursor, repaint all.
-// `child` is the folder just left when going up, "" when going in.
-static bool showFolder(const std::string &dir, const std::string &child) {
-  std::vector<std::string> above;    // names in the folder we are leaving
-  if (child.empty() && !cwd.empty())
-    for (size_t i = 1; i < entries.size(); i++) above.push_back(entries[i].name);
-  CrumbTrail trail;
-  latching = true;
-  const bool ok = loadDir(dir);
-  if (ok) {
-    if (!child.empty()) {
-      int at = -1;
-      for (int i = entries.size() - 1; i > 0; i--)
-        if (!strcasecmp(entries[i].name.c_str(), child.c_str()) &&
-            (at < 0 || entries[i].name == child)) at = i;
-      if (at >= 0) sel = at;
-    }
-    settleScroll();
-    drawBrowser();
-  }
-  latching = false;
-  // A damaged folder entry can point at its parent or at the root of the card.
-  if (ok && above.size() > 1 && above.size() == entries.size() - 1) {
-    size_t found = 0;
-    for (const std::string &a : above)
-      for (size_t i = 1; i < entries.size(); i++)
-        if (entries[i].name == a) { found++; break; }
-    if (found == above.size()) flashNote("Same list as parent: check the card");
-  }
-  return ok;
 }
 
 static void goUp() {
   if (cwd.empty()) return;
-  const size_t slash = cwd.rfind('/');
-  if (slash != 0) {
+  size_t slash = cwd.rfind('/');
+  if (slash == 0) {                              // at /sd or /usb
+    loadRoot(cwd == "/sd" ? DRIVE_SD : DRIVE_USB);
+  } else {
     const std::string child = cwd.substr(slash + 1), parent = cwd.substr(0, slash);
-    if (showFolder(parent, child)) return;
+    if (!loadDir(parent, child)) loadRoot();
   }
-  const int drive = cwd.rfind("/sd", 0) == 0 ? 0 : 1;   // at /sd or /usb, or no parent
-  loadRoot();
-  sel = drive;
-  settleScroll();
-  drawBrowser();
 }
 
 // Next file row of the given kind in direction dir, or -1.
@@ -4606,8 +4390,14 @@ static void playFrom(int row) {
   drawBrowser();
 }
 
+static void flashNote(const char *text) {
+  footNote = text;
+  noteUntil = (millis() + 2000) | 1;
+  drawFooter();
+}
+
 static void openSelected() {
-  if (sel < 0 || sel >= (int)entries.size()) return;
+  if (entries.empty()) return;
   const Entry e = entries[sel];
   if (e.type == E_UP) { goUp(); return; }
   if (e.type == E_FILE) {
@@ -4627,27 +4417,27 @@ static void openSelected() {
   }
 
   std::string dir;
-  crumb(CR_OPEN, e.name.c_str(), sel);
   if (e.type == E_DRIVE) {
-    bool ready;
-    {
-      CrumbTrail trail;
-      if (sel == DRIVE_SD) crumb(CR_SD_RETRY);
-      ready = sel == DRIVE_SD ? storageRetrySD() : storageMounted(DRIVE_USB);
-    }
-    if (!ready) {
-      const char *why = sel == DRIVE_SD ? "No SD card (FAT32)" : "No USB drive (FAT32)";
+    if (sel == DRIVE_SD && !storageRetrySD()) {
+      message("No SD card", "Insert FAT32 media");
+      waitMs(1500);
       drawBrowser();
-      flashNote(why);
+      return;
+    }
+    if (sel == DRIVE_USB && !storageMounted(DRIVE_USB)) {
+      message("No USB drive", "Insert FAT32 media");
+      waitMs(1500);
+      drawBrowser();
       return;
     }
     dir = sel == DRIVE_SD ? "/sd" : "/usb";
   } else {
     dir = cwd + "/" + e.name;
   }
-  if (!showFolder(dir, "")) {
+  if (!loadDir(dir)) {
+    message("Cannot read folder");
+    waitMs(1500);
     drawBrowser();
-    flashNote("Cannot read folder");
   }
 }
 
@@ -4738,10 +4528,7 @@ static void toggleShowAll() {
           !S_ISDIR(st.st_mode))
         marks.erase(marks.begin() + i);
     }
-  if (!loadDir(cwd)) { loadRoot(); return; }
-  sel = min(old, (int)entries.size() - 1);
-  for (size_t i = 0; i < entries.size(); i++)
-    if (entries[i].name == keep) sel = i;
+  if (!loadDir(cwd, keep, old)) loadRoot();
 }
 
 // A boxed list. Returns the chosen row, or -1 for Circle / Square.
@@ -4888,7 +4675,6 @@ static std::vector<std::string> targets() {
     bool inside = false;
     for (const std::string &q : all)
       inside |= p.size() > q.size() && p[q.size()] == '/' && p.compare(0, q.size(), q) == 0;
-    for (const std::string &q : out) inside |= !strcasecmp(p.c_str(), q.c_str());   // twins
     if (!inside) out.push_back(p);
   }
   return out;
@@ -4904,14 +4690,11 @@ static void refresh(const std::string &select) {
   space[DRIVE_SD].valid = space[DRIVE_USB].valid = false;
   marks.clear();
   if (stale(d, cwdGen)) { loadRoot(); return; }
-  while (!loadDir(dir)) {
+  while (!loadDir(dir, select, old)) {
     const size_t slash = dir.rfind('/');
     if (slash == 0) { loadRoot(); return; }
     dir.resize(slash);
   }
-  sel = min(old, (int)entries.size() - 1);
-  for (size_t i = 0; i < entries.size(); i++)
-    if (entries[i].name == select) sel = i;
 }
 
 static void beginWrite() { writing = true; menuWanted = false; }
@@ -4931,6 +4714,13 @@ static void pruneClip() {
   clip.paths = left;
 }
 
+// After a Paste or Delete, so ROOT has current numbers.
+static void measureSpace(Drive d) {
+  if (menuWanted || !storageMounted(d)) return;
+  message("Reading free space...");
+  spaceOf(d);
+}
+
 static void pasteClip() {
   const std::string dst = cwd;
   const bool move = clip.move;
@@ -4939,7 +4729,7 @@ static void pasteClip() {
     clip.paths.clear();
     return;
   }
-  const Drive to = driveOfPath(dst);
+  const Drive to = driveOfPath(dst), from = clip.drive;
   message("Checking...", "O: cancel");
   FsStats need = {};
   for (const std::string &p : clip.paths) {
@@ -4991,6 +4781,8 @@ static void pasteClip() {
   else if (job.skipped) banner(C_NAVY, "Done", "Some items skipped");
   if (move) pruneClip();               // keep only what is still to be moved
   refresh("");
+  measureSpace(to);
+  if (move && from != to) measureSpace(from);
   endWrite();
 }
 
@@ -5009,8 +4801,6 @@ static void deleteItems(const std::vector<std::string> &items) {
   else
     snprintf(note, sizeof(note), "%u items, %u folders, hidden files too",
              (unsigned)items.size(), (unsigned)s.dirs);
-  for (const std::string &p : items)
-    if (sharedPath(p)) snprintf(note, sizeof(note), "Twin rows: deletes #1 and contents!");
   static const char *const opts[] = {"Cancel", "Confirm Delete"};
   if (popup(title, note, opts, 2, nullptr) != 1) return;
 
@@ -5026,7 +4816,9 @@ static void deleteItems(const std::vector<std::string> &items) {
   writing = false;
   if (r != FS_OK && !menuWanted) banner(0xA000, fsText(r), job.name.c_str());
   pruneClip();
+  const Drive d = driveOfPath(cwd);
   refresh("");
+  measureSpace(d);
   endWrite();
 }
 
@@ -5313,11 +5105,6 @@ static void repath(std::string &p, const std::string &from, const std::string &t
     p = to + p.substr(from.size());
 }
 
-static void selectName(const std::string &name) {
-  for (size_t i = 0; i < entries.size(); i++)
-    if (entries[i].name == name) sel = i;
-}
-
 static void renameItem(const std::string path) {
   const size_t slash = path.rfind('/');
   const std::string dir = path.substr(0, slash), original = path.substr(slash + 1);
@@ -5339,14 +5126,11 @@ static void renameItem(const std::string path) {
     repath(cwd, path, to);
     space[driveOfPath(to)].valid = false;
   }
-  std::string dirNow = cwd;
-  if (!loadDir(dirNow)) {
+  const bool here = r == FS_OK && cwd == dir;
+  if (!loadDir(cwd, here ? name : keep, old)) {
     loadRoot();
   } else {
-    sel = min(old, (int)entries.size() - 1);
-    selectName(keep);
-    if (r == FS_OK && cwd == dir) {
-      selectName(name);
+    if (here) {
       // a new extension may have hidden it: hidden files are never left marked
       if (entries[sel].name != name) {
         const int m = markIndex(to);
@@ -5435,8 +5219,6 @@ static void actionMenu() {
   char note[64] = "";
   if (!marks.empty()) snprintf(note, sizeof(note), "%u marked", (unsigned)marks.size());
   else if (!t.empty()) snprintf(note, sizeof(note), "%.46s", leafOf(t[0]));
-  for (const std::string &p : t)
-    if (sharedPath(p)) snprintf(note, sizeof(note), "Twin rows: actions hit #1");
   const int c = popup("Actions", note, items, n, nullptr);
   switch (c < 0 ? A_CANCEL : acts[c]) {
     case A_COPY:
@@ -5469,52 +5251,6 @@ static void actionMenu() {
 // Copy / delete walk folders recursively, so the default 8 KB is too tight.
 // Keep this down here: the macro expands to a function, and Arduino puts its
 // generated prototypes above the first one, which must come after the types.
-static bool autoPick = true;         // until the first button press
-
-// Shows what the last run was doing if it did not end cleanly. Stays up until a
-// button, so it is readable; the boot-menu keys work here too.
-static void crashReport() {
-  const esp_reset_reason_t why = esp_reset_reason();
-  const bool valid = crumbBox.magic == CR_MAGIC && crumbBox.step < CR_COUNT &&
-                     crumbBox.check == ~crumbBox.step;
-  const bool bad = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT ||
-                   why == ESP_RST_WDT || why == ESP_RST_BROWNOUT || (valid && crumbBox.busy);
-  const CrumbBox last = crumbBox;
-  crumbClear();
-  if (!bad) return;
-  safeBoot = true;
-
-  char l[8][54] = {};
-  snprintf(l[0], sizeof(l[0]), "Reset: %s (%d)%s", resetText(why), (int)why,
-           valid && last.hung ? " after HANG" : "");
-  if (valid && last.step != CR_NONE) {
-    snprintf(l[1], sizeof(l[1]), "Step %lu: %s", (unsigned long)last.step, CR_TEXT[last.step]);
-    snprintf(l[2], sizeof(l[2]), "Row/count: %ld", (long)last.row);
-    snprintf(l[3], sizeof(l[3]), "Folder: %.*s", 40, last.path);
-    snprintf(l[4], sizeof(l[4]), "Item: %.*s", 40, last.item);
-    snprintf(l[5], sizeof(l[5]), "Low heap %lu  stack %lu", (unsigned long)last.heap,
-             (unsigned long)last.stack);
-    snprintf(l[6], sizeof(l[6]), "Auto-enter at boot: %s", last.autoEnter ? "yes" : "no");
-  } else {
-    snprintf(l[1], sizeof(l[1]), "No breadcrumb survived");
-  }
-  snprintf(l[7], sizeof(l[7]), "Photograph this, then press any button");
-
-  gfx->fillScreen(C_BLACK);
-  gfx->setTextColor(C_YELLOW);
-  gfx->setTextSize(2);
-  gfx->setCursor(10, 10);
-  gfx->print("LAST RUN CRASHED");
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_WHITE);
-  for (int i = 0; i < 8; i++) {
-    Serial.println(l[i]);
-    gfx->setCursor(10, 44 + i * 22);
-    gfx->print(l[i]);
-  }
-  while (!waitMs(50) && !startTapped) {}
-  startTapped = false;
-}
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 void setup() {
   Serial.begin(115200);
@@ -5527,10 +5263,6 @@ void setup() {
   ledcAttach(TFT_BL, 5000, 8);
   ledcWrite(TFT_BL, backlight);
   disableCore0WDT();                 // core 0 runs busy SPI transfers
-
-  const esp_timer_create_args_t hang = {.callback = crumbHung, .name = "hang"};
-  if (esp_timer_create(&hang, &crumbTimer) != ESP_OK) crumbTimer = nullptr;
-  crashReport();                     // before the drives, in case they crash
 
   if (!psramFound()) fatal("No PSRAM (PSRAM=opi)");
   for (int i = 0; i < JPEG_SLOTS; i++)
@@ -5563,11 +5295,10 @@ void setup() {
   xTaskCreatePinnedToCore(displayTask, "display", 8192, nullptr, 2, nullptr, 0);
 
   message("Checking SD card", "and USB drive...");
-  crumb(CR_MOUNT);
   storageBegin(3000);
   ringLoad();
   loadPrefs();
-  startScreen();
+  loadRoot();                          // always, however many drives are mounted
   if (!ringStored) {
     footNote = "Resume not saved: nvs_apps failed";
     drawFooter();
@@ -5575,17 +5306,11 @@ void setup() {
 }
 
 void loop() {
-  crumb(CR_POLL);
   const bool mountChange = storagePoll();
-  crumb(CR_IDLE);
   if (dropStale() || mountChange) {
-    if (autoPick) {
-      startScreen();
-    } else {
-      if ((cwd.rfind("/usb", 0) == 0 && !storageMounted(DRIVE_USB)) ||
-          (cwd.rfind("/sd", 0) == 0 && !storageMounted(DRIVE_SD))) loadRoot();
-      drawBrowser();
-    }
+    if ((cwd.rfind("/usb", 0) == 0 && !storageMounted(DRIVE_USB)) ||
+             (cwd.rfind("/sd", 0) == 0 && !storageMounted(DRIVE_SD))) loadRoot();
+    drawBrowser();
   }
 
   if (noteUntil && (int32_t)(millis() - noteUntil) >= 0) {
@@ -5594,11 +5319,10 @@ void loop() {
     drawFooter();
   }
 
+  static Repeat scroll = {0, 0};
   static uint32_t lastKey = 0;
   uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN | PAD_START);
   if (startTapped) { startTapped = false; k |= PAD_START; }
-  k |= heldBack;
-  heldBack = 0;
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
   if (dragging && !(padHeld & PAD_L3)) dragFinish();
@@ -5606,7 +5330,6 @@ void loop() {
   kbKey = 0;
   if (key && !dragging && browserKey(key)) {
     lastKey = millis();
-    autoPick = false;
     startTapped = false;
     return;
   }
@@ -5616,7 +5339,6 @@ void loop() {
     return;
   }
   lastKey = millis();
-  autoPick = false;
   if (!dragging && (k & PAD_L3)) dragBegin();
   if (dragging) { dragKeys(k); return; }   // other buttons wait for the release
 
