@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
 #include <math.h>
 #include <algorithm>
 #include <vector>
@@ -272,10 +273,11 @@ static volatile int speedPct = 100;        // 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
 // Video picture mode: per-channel tone tables applied to decoded frames.
-// 32 + 64 + 32 entries, already shifted into place = 256 bytes.
+// One table set per position of a 2x2 Bayer cell, entries already shifted into
+// place: 4 x (32 + 64 + 32) x 2 bytes = 1 KB.
 enum { PIC_STD, PIC_SOFT, PIC_VIVID, PIC_MODES };
 static uint8_t picMode = PIC_STD;
-static uint16_t lutR[32], lutG[64], lutB[32];
+static uint16_t lutR[4][32], lutG[4][64], lutB[4][32];
 static bool picAsked = false;              // Select+Triangle or the V key
 static bool videoActive = false;
 static uint32_t hudRate = 0;               // file sample rate, 0 = no sound
@@ -324,27 +326,44 @@ struct MediaClock {
 
 // ------------------------------------------------------------ picture modes
 static float toneCurve(float x) {
-  if (picMode == PIC_SOFT) {         // lift shadows, hold back highlights
-    x += 0.08f * x * (1.0f - x);
-    return (16.0f + 219.0f * x) / 255.0f;
+  if (picMode == PIC_SOFT) {         // lifted toe, rolled-off shoulder
+    static const uint8_t in[] = {0, 8, 32, 64, 128, 192, 224, 255};
+    static const uint8_t out[] = {22, 30, 50, 76, 132, 188, 212, 232};
+    const float v = x * 255.0f;
+    int i = 0;
+    while (i < 6 && v > in[i + 1]) i++;
+    return (out[i] + (v - in[i]) * (out[i + 1] - out[i]) / (in[i + 1] - in[i])) / 255.0f;
   }
   if (picMode == PIC_VIVID) return x + 0.5f * (x * x * (3.0f - 2.0f * x) - x);
   return x;
 }
 
 static void buildPicLut() {
-  for (int i = 0; i < 64; i++) lutG[i] = (uint16_t)(toneCurve(i / 63.0f) * 63.0f + 0.5f) << 5;
-  for (int i = 0; i < 32; i++) {
-    const uint16_t v = (uint16_t)(toneCurve(i / 31.0f) * 31.0f + 0.5f);
-    lutR[i] = v << 11;
-    lutB[i] = v;
+  static const float th[4] = {0.125f, 0.625f, 0.875f, 0.375f};
+  for (int k = 0; k < 4; k++) {
+    for (int i = 0; i < 64; i++)
+      lutG[k][i] = (uint16_t)min(63, (int)(toneCurve(i / 63.0f) * 63.0f + th[k])) << 5;
+    for (int i = 0; i < 32; i++) {
+      const uint16_t v = min(31, (int)(toneCurve(i / 31.0f) * 31.0f + th[k]));
+      lutR[k][i] = v << 11;
+      lutB[k][i] = v;
+    }
   }
 }
 
-static void __attribute__((optimize("O2"))) applyPicLut(uint16_t *px, size_t n) {
-  for (uint16_t *end = px + n; px < end; px++) {
-    const uint32_t c = *px;
-    *px = lutR[c >> 11] | lutG[(c >> 5) & 63] | lutB[c & 31];
+static inline uint16_t picPixel(uint32_t c, int k) {
+  return lutR[k][c >> 11] | lutG[k][(c >> 5) & 63] | lutB[k][c & 31];
+}
+
+static void __attribute__((optimize("O2"))) applyPicLut(uint16_t *px, int w, int h) {
+  for (int y = 0; y < h; y++, px += w) {
+    const int k = (y & 1) * 2;
+    int x = 0;
+    for (; x + 1 < w; x += 2) {
+      px[x] = picPixel(px[x], k);
+      px[x + 1] = picPixel(px[x + 1], k + 1);
+    }
+    if (x < w) px[x] = picPixel(px[x], k);
   }
 }
 
@@ -740,8 +759,12 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   else if (hudRate)
     snprintf(rate, sizeof(rate), "%luHz", (unsigned long)hudRate);
   static const char *const pics[] = {"STD", "SOFT", "VIVID"};
-  snprintf(h.l2, sizeof(h.l2), "%s BL%3d%% %-5s %-8s %-5s %s", vol, brightShown(), speed,
-           modes[playMode], videoActive ? pics[picMode] : "", rate);
+  char pic[12] = "";
+  if (videoActive) snprintf(pic, sizeof(pic), "PIC: %s", pics[picMode]);
+  const int len = snprintf(h.l2, sizeof(h.l2), "%s BL%3d%% %-5s %-8s %s", vol, brightShown(),
+                           speed, modes[playMode], pic);
+  if (*rate && len + 1 + (int)strlen(rate) <= 52)
+    snprintf(h.l2 + len, sizeof(h.l2) - len, " %s", rate);
   if (durMs && posMs > durMs) posMs = durMs;
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
@@ -1284,7 +1307,7 @@ static bool decode(const Frame &f, int target, Shot &s) {
   s.fb = target;
   s.w = info.width;
   s.h = info.height;
-  if (picMode != PIC_STD) applyPicLut(fb[target], (size_t)info.width * info.height);
+  if (picMode != PIC_STD) applyPicLut(fb[target], info.width, info.height);
   s.x = (gfx->width() - s.w) / 2;
   s.y = (gfx->height() - s.h) / 2;
   return true;
@@ -3951,10 +3974,20 @@ static std::string playableDir(Drive d) {
   return "";
 }
 
+static Repeat scroll = {0, 0};           // held up / down in the list
+static uint16_t heldBack = 0;            // Back pressed while a folder was loading
+static bool latching = false;
+
+// The pad is only polled, so a short tap during slow card work would be lost.
+static void latchBack() {
+  if (latching) heldBack |= pollInput() & (PAD_CIRCLE | PAD_SQUARE);
+}
+
 static void loadRoot() {
   cwd = "";
   marks.clear();                     // marks do not survive leaving a drive
   dragging = false;
+  listCut = false;
   entries = {{"[SD]", E_DRIVE, 0, 0, false}, {"[USB]", E_DRIVE, 0, 0, false}};
   sel = 0;
 }
@@ -3992,6 +4025,7 @@ static void sortEntries() {
     else if (sortKey == S_TYPE) c = strcasecmp(extOf(a), extOf(b));
     if (c) return sortDesc ? c > 0 : c < 0;
     c = strcasecmp(a.name.c_str(), b.name.c_str());
+    if (!c) return a.twin < b.twin;  // "#2" stays after the first
     return sortKey == S_NAME && sortDesc ? c > 0 : c < 0;    // ties: A to Z
   });
 }
@@ -4018,8 +4052,8 @@ static std::u16string lookOf(const std::string &name) {
   return out;
 }
 
-// FAT ignores case, so two rows that differ only in case are one path: keep one.
-// Different names that still draw the same get a number.
+// FAT ignores case, so names that differ only in case are one path. Those rows
+// are hidden unless "Show all files" is on. Rows that look alike get a number.
 static void markTwins() {
   std::vector<std::u16string> looks;
   looks.reserve(entries.size());
@@ -4028,11 +4062,12 @@ static void markTwins() {
     const std::u16string look = lookOf(entries[i].name);
     bool same = false;
     uint8_t twin = 0;
-    for (size_t j = 1; j < kept && !same; j++) {
-      if (!strcasecmp(entries[j].name.c_str(), entries[i].name.c_str())) same = true;
-      else if (looks[j] == look && entries[j].type == entries[i].type && twin < 98) twin++;
+    for (size_t j = 1; j < kept; j++) {
+      const bool path = !strcasecmp(entries[j].name.c_str(), entries[i].name.c_str());
+      same |= path;
+      if ((path || (looks[j] == look && entries[j].type == entries[i].type)) && twin < 98) twin++;
     }
-    if (same) continue;
+    if (same && !showAllFiles) continue;
     if (kept != i) entries[kept] = entries[i];
     entries[kept].twin = twin;
     looks.push_back(look);
@@ -4041,27 +4076,45 @@ static void markTwins() {
   entries.resize(kept);
 }
 
+// True if more than one listed row leads to this path.
+static bool sharedPath(const std::string &path) {
+  if (path.compare(0, path.rfind('/'), cwd) != 0) return false;   // another folder
+  const char *leaf = path.c_str() + path.rfind('/') + 1;
+  int rows = 0;
+  for (const Entry &e : entries) rows += !strcasecmp(e.name.c_str(), leaf);
+  return rows > 1;
+}
+
+// On failure nothing changes: the old path and its list stay together.
 static bool loadDir(const std::string &dir) {
   DIR *d = opendir(dir.c_str());
   if (!d) return false;
-  if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
-  cwd = dir;
-  cwdGen = storageGeneration(driveOfPath(dir));
-  dragging = false;                  // row numbers are about to change
-  entries.clear();
-  timesLoaded = listCut = false;
-  entries.push_back({"..", E_UP, 0, 0, false});
+  std::vector<Entry> list;
+  list.push_back({"..", E_UP, 0, 0, false});
+  bool cut = false;
+  int err = 0;
   for (;;) {
+    errno = 0;
     dirent *e = readdir(d);
-    if (!e) break;
+    if (!e) { err = errno; break; }
     const char *n = e->d_name;
     if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
     const bool isDir = e->d_type == DT_DIR;
     if (!isDir && !showAllFiles && kindOf(n) == K_NONE && !leftover(n)) continue;
-    if (entries.size() >= MAX_ENTRIES) { listCut = true; break; }
-    entries.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
+    if (list.size() >= MAX_ENTRIES) { cut = true; break; }
+    list.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
+    if (list.size() % 8 == 0) latchBack();
   }
   closedir(d);
+  Serial.printf("dir %s: %u rows, error %d\n", dir.c_str(), (unsigned)list.size() - 1, err);
+  if (err) return false;
+  if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
+  cwd = dir;
+  cwdGen = storageGeneration(driveOfPath(dir));
+  dragging = false;                  // row numbers are about to change
+  entries.swap(list);
+  timesLoaded = false;
+  listCut = cut;
   markTwins();
   sortEntries();
   sel = entries.size() > 1 ? 1 : 0;
@@ -4181,7 +4234,7 @@ static bool composeRow(int i) {
       snprintf(badge, sizeof(badge), "p%lu", (unsigned long)r->pageIndex + 1);
     }
   }
-  if (!badge[0] && e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
+  if (e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
   const int badgeW = strlen(badge) * 6;
   const int edge = (int)entries.size() > ROWS ? 316 : 320;     // scroll bar
   // the end is kept, so episode numbers and extensions stay readable
@@ -4275,7 +4328,10 @@ static void composeBrowser() {
   cvFill(screenCv(), 0, 0, SCR_W, SCR_H, T_BG);
   composeHeader();
   const int first = (sel / ROWS) * ROWS;
-  for (int i = first; i < first + ROWS; i++) composeRow(i);
+  for (int i = first; i < first + ROWS; i++) {
+    composeRow(i);
+    latchBack();
+  }
   composeScroll(LIST_Y, LIST_Y + ROWS * ROW_H);
   composeFooter();
 }
@@ -4302,19 +4358,61 @@ static void startScreen() {
   loadRoot();
 }
 
+// A timed note in the footer. It never blocks, so Back still works under it.
+static void flashNote(const char *text) {
+  footNote = text;
+  noteUntil = (millis() + 2000) | 1;
+  drawFooter();
+}
+
+// A held direction must not move at once in the new list.
+static void settleScroll() {
+  scroll.last = heldVertical(64);
+  scroll.next = millis() + 350;
+}
+
+// Every folder change made while browsing: load, place the cursor, repaint all.
+// `child` is the folder just left when going up, "" when going in.
+static bool showFolder(const std::string &dir, const std::string &child) {
+  std::vector<std::string> above;    // names in the folder we are leaving
+  if (child.empty() && !cwd.empty())
+    for (size_t i = 1; i < entries.size(); i++) above.push_back(entries[i].name);
+  latching = true;
+  const bool ok = loadDir(dir);
+  if (ok) {
+    if (!child.empty()) {
+      int at = -1;
+      for (int i = entries.size() - 1; i > 0; i--)
+        if (!strcasecmp(entries[i].name.c_str(), child.c_str()) &&
+            (at < 0 || entries[i].name == child)) at = i;
+      if (at >= 0) sel = at;
+    }
+    settleScroll();
+    drawBrowser();
+  }
+  latching = false;
+  // A damaged folder entry can point at its parent or at the root of the card.
+  if (ok && above.size() > 1 && above.size() == entries.size() - 1) {
+    size_t found = 0;
+    for (const std::string &a : above)
+      for (size_t i = 1; i < entries.size(); i++)
+        if (entries[i].name == a) { found++; break; }
+    if (found == above.size()) flashNote("Same list as parent: check the card");
+  }
+  return ok;
+}
+
 static void goUp() {
   if (cwd.empty()) return;
-  size_t slash = cwd.rfind('/');
-  if (slash == 0) {                              // at /sd or /usb
-    int drive = cwd == "/sd" ? 0 : 1;
-    loadRoot();
-    sel = drive;
-  } else {
-    std::string child = cwd.substr(slash + 1), parent = cwd.substr(0, slash);
-    if (!loadDir(parent)) loadRoot();
-    else for (size_t i = 0; i < entries.size(); i++)
-      if (entries[i].name == child) sel = i;
+  const size_t slash = cwd.rfind('/');
+  if (slash != 0) {
+    const std::string child = cwd.substr(slash + 1), parent = cwd.substr(0, slash);
+    if (showFolder(parent, child)) return;
   }
+  const int drive = cwd.rfind("/sd", 0) == 0 ? 0 : 1;   // at /sd or /usb, or no parent
+  loadRoot();
+  sel = drive;
+  settleScroll();
   drawBrowser();
 }
 
@@ -4378,12 +4476,6 @@ static void playFrom(int row) {
   drawBrowser();
 }
 
-static void flashNote(const char *text) {
-  footNote = text;
-  noteUntil = (millis() + 2000) | 1;
-  drawFooter();
-}
-
 static void openSelected() {
   if (entries.empty()) return;
   const Entry e = entries[sel];
@@ -4406,24 +4498,21 @@ static void openSelected() {
 
   std::string dir;
   if (e.type == E_DRIVE) {
-    if (sel == DRIVE_SD && !storageRetrySD()) {
-      message("No SD card", "Insert FAT32 media");
-      waitMs(1500);
+    const bool ready = sel == DRIVE_SD ? storageRetrySD() : storageMounted(DRIVE_USB);
+    if (!ready) {
+      const char *why = sel == DRIVE_SD ? "No SD card (FAT32)" : "No USB drive (FAT32)";
       drawBrowser();
-      return;
-    }
-    if (sel == DRIVE_USB && !storageMounted(DRIVE_USB)) {
-      message("No USB drive", "Insert FAT32 media");
-      waitMs(1500);
-      drawBrowser();
+      flashNote(why);
       return;
     }
     dir = sel == DRIVE_SD ? "/sd" : "/usb";
   } else {
     dir = cwd + "/" + e.name;
   }
-  if (!loadDir(dir)) { message("Cannot read folder"); waitMs(1500); }
-  drawBrowser();
+  if (!showFolder(dir, "")) {
+    drawBrowser();
+    flashNote("Cannot read folder");
+  }
 }
 
 // ------------------------------------------------------------ file actions
@@ -4663,6 +4752,7 @@ static std::vector<std::string> targets() {
     bool inside = false;
     for (const std::string &q : all)
       inside |= p.size() > q.size() && p[q.size()] == '/' && p.compare(0, q.size(), q) == 0;
+    for (const std::string &q : out) inside |= !strcasecmp(p.c_str(), q.c_str());   // twins
     if (!inside) out.push_back(p);
   }
   return out;
@@ -4783,6 +4873,8 @@ static void deleteItems(const std::vector<std::string> &items) {
   else
     snprintf(note, sizeof(note), "%u items, %u folders, hidden files too",
              (unsigned)items.size(), (unsigned)s.dirs);
+  for (const std::string &p : items)
+    if (sharedPath(p)) snprintf(note, sizeof(note), "Twin rows: deletes #1 and contents!");
   static const char *const opts[] = {"Cancel", "Confirm Delete"};
   if (popup(title, note, opts, 2, nullptr) != 1) return;
 
@@ -5207,6 +5299,8 @@ static void actionMenu() {
   char note[64] = "";
   if (!marks.empty()) snprintf(note, sizeof(note), "%u marked", (unsigned)marks.size());
   else if (!t.empty()) snprintf(note, sizeof(note), "%.46s", leafOf(t[0]));
+  for (const std::string &p : t)
+    if (sharedPath(p)) snprintf(note, sizeof(note), "Twin rows: actions hit #1");
   const int c = popup("Actions", note, items, n, nullptr);
   switch (c < 0 ? A_CANCEL : acts[c]) {
     case A_COPY:
@@ -5310,10 +5404,11 @@ void loop() {
     drawFooter();
   }
 
-  static Repeat scroll = {0, 0};
   static uint32_t lastKey = 0;
   uint16_t k = pollInput() & ~(PAD_UP | PAD_DOWN | PAD_START);
   if (startTapped) { startTapped = false; k |= PAD_START; }
+  k |= heldBack;
+  heldBack = 0;
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
   if (dragging && !(padHeld & PAD_L3)) dragFinish();
