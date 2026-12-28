@@ -1,4 +1,4 @@
-// MJPEG + PCM AVI and WAV player, JPEG/BMP image viewer, CBZ comic reader,
+// MJPEG + PCM AVI and WAV player, JPEG/PNG/BMP image viewer, CBZ comic reader,
 // text/HTML book reader (English and Arabic) and file browser for ESP32-S3-N16R8.
 // Based on the idea of moononournation/aviPlayer.
 //
@@ -66,9 +66,9 @@
 #define HUD_MS        3000
 #define SCR_W         320
 #define SCR_H         240
-#define OV_TOP        24             // playback overlay: top strip height
+#define OV_TOP        30             // playback overlay: top strip height
 #define OV_BOT        24             // playback overlay: bottom strip height
-#define OV_H          24             // strip buffer height (>= both of the above)
+#define OV_H          30             // strip buffer height (>= both of the above)
 #define INFO_H        16             // image viewer info strip height
 #define RESUME_SLOTS  32             // entries in the NVS resume ring
 #define RESUME_PART   "nvs_apps"
@@ -77,6 +77,7 @@
 #define ROWS          11
 #define ROW_H         18
 #define LIST_Y        24
+#define DRIVE_H       48             // drive card on the ROOT screen
 #define MAX_ENTRIES   500
 #define VOL_MAX       200
 #define VOL_DEFAULT   120
@@ -135,7 +136,8 @@ enum SortKey { S_NAME, S_DATE, S_TYPE };
 struct Frame { int slot; uint32_t len; uint32_t index; };   // slot -1 = end
 struct Hud {
   bool on;
-  char l1[54];                       // top strip, line 1: name + source
+  char l1[128];                      // top strip, line 1: name (UTF-8)
+  char src[4];                       // "SD" or "USB"
   char l2[54];                       // top strip, line 2: volume, brightness, ...
   char t1[54];                       // bottom strip: elapsed, remaining, total
   uint16_t fill;                     // progress, 0..312
@@ -159,6 +161,46 @@ struct ResumeRing { uint32_t magic, count; ResumeEntry e[RESUME_SLOTS]; };   // 
 struct Live { LiveKind kind; uint64_t key; uint32_t a, b; bool done; };
 // Bytes of a picture: part of an open file, or a block of PSRAM.
 struct ByteSrc { int fd; const uint8_t *mem; uint32_t base, len, pos; };
+enum PicType { PT_UNKNOWN, PT_JPEG, PT_PNG, PT_BMP, PT_GIF, PT_WEBP };
+// What the header bytes of a picture say, read before any decoding.
+struct PicInfo {
+  uint8_t type, sof, comps, prec, interlace;
+  int8_t adobe;                      // APP14 colour transform, -1 = no APP14
+  bool rgbIds;                       // components are named 'R','G','B'
+  uint32_t w, h, bytes;
+};
+struct JxHuff { uint16_t fast[512]; int32_t maxcode[17], delta[17]; uint8_t val[256]; bool ok; };
+struct JxComp {
+  uint8_t id, h, v, tq, td, ta;
+  int pred;
+  uint32_t bw, bh;                   // blocks including MCU padding
+  uint32_t sw, sh;                   // blocks in a scan of this component alone
+  uint64_t *nz;                      // per block: which coefficients are not zero
+  int16_t *coef;                     // the band being kept, N*N per block
+  uint8_t *plane;                    // one MCU row of samples
+};
+// State of the full JPEG decoder (progressive, grey, CMYK, multi-scan).
+struct JxDec {
+  ByteSrc *src;
+  size_t have, at;
+  uint32_t bits, polled;
+  int nbits, marker;
+  bool progressive, eof, bad, cancel;
+  int ncomp, hmax, vmax, restart, eobrun, adobe;
+  int shift, N;                      // output scale 1 / (1 << shift), N = 8 >> shift
+  uint32_t w, h, mcux, mcuy, row0, row1;
+  uint16_t q[4][64];                 // natural order
+  int8_t keep[64];                   // zigzag index -> place in an N*N block
+  float idct[8][8];
+  JxComp comp[4];
+  JxHuff huff[2][4];
+};
+struct PngState {
+  uint32_t w, h, ow, oh, f, y, rowBytes, got;
+  uint8_t depth, ctype, chans, bpp;
+  uint8_t *cur, *prev;
+  uint8_t pal[256 * 4];              // R, G, B, A
+};
 struct ZipPage { std::string name; uint32_t lho, csize, usize; uint16_t method, flags; };
 struct HtmlStrip {
   uint8_t state, nameLen, entLen, match, newlines, dashes;
@@ -267,7 +309,8 @@ static bool hasExt(const char *n, const char *ext) {
 
 static FileKind kindOf(const char *n) {
   if (hasExt(n, ".avi") || hasExt(n, ".wav")) return K_AV;
-  if (hasExt(n, ".jpg") || hasExt(n, ".jpeg") || hasExt(n, ".bmp")) return K_IMG;
+  if (hasExt(n, ".jpg") || hasExt(n, ".jpeg") || hasExt(n, ".bmp") || hasExt(n, ".png") ||
+      hasExt(n, ".gif") || hasExt(n, ".webp")) return K_IMG;
   if (hasExt(n, ".cbz")) return K_CBZ;
   for (const char *e : {".txt", ".md", ".csv", ".ini", ".log", ".json", ".xml",
                         ".htm", ".html", ".xhtml"})
@@ -445,11 +488,12 @@ static void backToMenu() {
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "boot-menu");
   if (!p) p = esp_partition_find_first(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "launcher");
-  if (p && esp_ota_set_boot_partition(p) == ESP_OK) {
-    saveLive();                      // leaving counts as Stop
-    savePrefs();
+  if (!p) return;
+  saveLive();                        // leaving counts as Stop
+  if (ringDirty) ringSave();
+  savePrefs();
+  if (esp_ota_set_boot_partition(p) == ESP_OK)
     esp_restart();                   // no drawing: display task may be busy
-  }
 }
 
 // Newly pressed buttons. Also handles the boot-menu combo and the BOOT button
@@ -481,6 +525,10 @@ static uint16_t pollInput() {
   rawAt = millis();
   uint16_t kbHeld = 0, kbTap = 0;
   if (!typing) kbPoll(kbHeld, kbTap);
+  if (ps2MenuAsked) {                // Ctrl+Alt+Esc or F10
+    ps2MenuAsked = false;
+    backToMenu();
+  }
   kbDpad = (kbHeld | kbTap) & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT) & ~padDpad;
   padDpad |= kbDpad;
   padHeld = steady;
@@ -608,6 +656,8 @@ static uint32_t pickOutRate(uint32_t r) {
   }
 }
 
+static std::string fitText(const std::string &s, int maxW, bool big, int tail);
+
 static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
                    const char *src) {
   Hud h = {};
@@ -617,7 +667,13 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x" : "1.0x";
   char vol[10], a[12], b[12], r[12];
   volumeText(vol, sizeof(vol));
-  snprintf(h.l1, sizeof(h.l1), "%-44.44s %-3s", name, src);
+  static std::string nameFor, nameShown;   // laid out once per file, not per frame
+  if (nameFor != name) {
+    nameFor = name;
+    nameShown = fitText(nameFor, 278, false, 6);
+  }
+  snprintf(h.l1, sizeof(h.l1), "%s", nameShown.c_str());
+  snprintf(h.src, sizeof(h.src), "%s", src);
   char rate[20] = "";
   if (hudRate && pickOutRate(hudRate) != hudRate)
     snprintf(rate, sizeof(rate), "%lu>%luHz", (unsigned long)hudRate,
@@ -636,7 +692,7 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
 }
 
 static bool sameHud(const Hud &a, const Hud &b) {
-  return a.on == b.on && a.fill == b.fill && !strcmp(a.l1, b.l1) &&
+  return a.on == b.on && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
          !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
@@ -854,13 +910,23 @@ static void blit(int y, int h) {
   gfx->draw16bitRGBBitmap(0, y, fb[0] + (size_t)y * SCR_W, SCR_W, h);
 }
 
+static void cvUtf8(const Canvas &c, int x, int y, const std::string &s, uint16_t color, bool big);
+
 // Draws whatever part of the playback overlay falls inside the canvas.
 static void hudCompose(const Canvas &c, const Hud &h) {
   const int by = SCR_H - OV_BOT;
   cvStipple(c, 0, OV_TOP);
   cvStipple(c, by, SCR_H);
-  cvText(c, 4, 0, h.l1);
-  cvText(c, 4, 11, h.l2);
+  bool plain = true;
+  for (const char *p = h.l1; *p; p++) plain &= (uint8_t)*p < 0x80;
+  if (plain) {
+    cvText(c, 4, 2, h.l1);
+  } else {                                           // Arabic title
+    cvUtf8(c, 5, 1, h.l1, C_BLACK, false);
+    cvUtf8(c, 4, 0, h.l1, C_WHITE, false);
+  }
+  cvText(c, SCR_W - 4 - (int)strlen(h.src) * FONT_W, 2, h.src);
+  cvText(c, 4, 17, h.l2);
   cvText(c, 4, by + 2, h.t1);
   cvFill(c, 4, by + 18, h.fill, 3, C_GREEN);         // thin 3 px progress bar
   cvFill(c, 4 + h.fill, by + 18, 312 - h.fill, 3, C_GRAY);
@@ -1355,16 +1421,21 @@ static PlayResult playWav(const std::string &path, const char *name) {
   const char *src = sourceOf(path);
   startRequests();
 
-  gfx->fillScreen(C_BLACK);
-  gfx->setTextSize(2);
-  gfx->setTextColor(C_GREEN);
-  gfx->setCursor(10, 60);
-  gfx->print("Now playing");
-  gfx->setTextColor(C_WHITE);
-  size_t len = strlen(name);
-  for (size_t i = 0, row = 0; i < len && row < 4; i += 25, row++) {
-    gfx->setCursor(10, 90 + row * 20);
-    gfx->printf("%.25s", name + i);
+  {
+    const Canvas c = screenCv();       // fb[0] is idle while no video plays
+    cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
+    cvFill(c, 10, 48, 82, 16, C_DKGRN);
+    cvGlyphs(c, 18, 50, "NOW PLAYING", C_WHITE);
+    cvFill(c, 10, 68, 300, 1, C_GRAY);
+    const std::string full = name;
+    int y = 78;
+    for (size_t at = 0, to = 0; at < full.size() && y < 154; at = to, y += 20) {
+      to = utf8Next(full, at);
+      while (to < full.size() && textW(full.substr(at, utf8Next(full, to) - at), true) <= 300)
+        to = utf8Next(full, to);
+      cvUtf8(c, 10, y, full.substr(at, to - at), C_WHITE, true);
+    }
+    blit(0, SCR_H);
   }
 
   uint32_t offset = 0, from = 0;       // bytes read / position playback began
@@ -1515,9 +1586,869 @@ static inline uint16_t dither565(uint32_t r, uint32_t g, uint32_t b, int x, int 
   return (div255(r * 31 + t) << 11) | (div255(g * 63 + t) << 5) | div255(b * 31 + t);
 }
 
-// JPEG stills go through the ROM's TJpgDec: it reads the file in small pieces
-// (no 8 MB input buffer), saturates every colour channel, and can shrink by
-// 1/2, 1/4 or 1/8 while decoding.
+// ------------------------------------------------------- picture header probe
+static PicInfo picInfo;              // the picture being opened
+
+static uint32_t be16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
+static uint32_t be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
+}
+
+static bool srcAt(ByteSrc &s, uint32_t pos, uint8_t *dst, size_t n) {
+  s.pos = pos;
+  return srcRead(s, dst, n);
+}
+
+// Magic bytes first, so a PNG that is named .jpg still opens.
+static void picProbe(ByteSrc &src, PicInfo &p) {
+  p = {};
+  p.adobe = -1;
+  p.bytes = src.len;
+  uint8_t h[32] = {};
+  const size_t n = min((size_t)src.len, sizeof(h));
+  if (n < 4 || !srcAt(src, 0, h, n)) return;
+  if (h[0] == 0xFF && h[1] == 0xD8) {
+    p.type = PT_JPEG;
+    uint32_t at = 2;
+    for (int guard = 0; guard < 1000; guard++) {
+      uint8_t m[4];
+      if (!srcAt(src, at, m, 2) || m[0] != 0xFF) break;
+      if (m[1] == 0xFF) { at++; continue; }              // fill byte
+      if (m[1] == 0x01 || (m[1] >= 0xD0 && m[1] <= 0xD8)) { at += 2; continue; }
+      if (m[1] == 0xD9 || !srcAt(src, at + 2, m + 2, 2)) break;
+      const uint32_t len = be16(m + 2);
+      if (len < 2) break;
+      if (m[1] >= 0xC0 && m[1] <= 0xCF && m[1] != 0xC4 && m[1] != 0xC8 && m[1] != 0xCC) {
+        uint8_t f[18] = {};
+        const size_t want = min((uint32_t)sizeof(f), len - 2);
+        if (want < 6 || !srcAt(src, at + 4, f, want)) break;
+        p.sof = m[1];
+        p.prec = f[0];
+        p.h = be16(f + 1);
+        p.w = be16(f + 3);
+        p.comps = f[5];
+        p.rgbIds = p.comps == 3 && want >= 15 && f[6] == 'R' && f[9] == 'G' && f[12] == 'B';
+        break;
+      }
+      if (m[1] == 0xEE && len >= 14) {
+        uint8_t a[12];
+        if (srcAt(src, at + 4, a, 12) && !memcmp(a, "Adobe", 5)) p.adobe = a[11];
+      }
+      if (m[1] == 0xDA) break;
+      at += 2 + len;
+    }
+  } else if (n >= 29 && !memcmp(h, "\x89PNG\r\n\x1a\n", 8)) {
+    p.type = PT_PNG;
+    p.w = be32(h + 16);
+    p.h = be32(h + 20);
+    p.prec = h[24];
+    p.comps = h[25];                                     // PNG colour type
+    p.interlace = h[28];
+  } else if (h[0] == 'B' && h[1] == 'M') {
+    p.type = PT_BMP;
+    if (n >= 26) {
+      p.w = rd32(h + 18);
+      const int32_t tall = (int32_t)rd32(h + 22);
+      p.h = tall < 0 ? (uint32_t)0 - (uint32_t)tall : (uint32_t)tall;
+    }
+  } else if (n >= 10 && !memcmp(h, "GIF8", 4)) {
+    p.type = PT_GIF;
+    p.w = rd16(h + 6);
+    p.h = rd16(h + 8);
+  } else if (n >= 30 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WEBP", 4)) {
+    p.type = PT_WEBP;
+    if (!memcmp(h + 12, "VP8X", 4)) {
+      p.w = (rd32(h + 24) & 0xFFFFFF) + 1;
+      p.h = (rd32(h + 26) >> 8) + 1;
+    } else if (!memcmp(h + 12, "VP8 ", 4)) {
+      p.w = rd16(h + 26) & 0x3FFF;
+      p.h = rd16(h + 28) & 0x3FFF;
+    } else if (!memcmp(h + 12, "VP8L", 4)) {
+      const uint32_t v = rd32(h + 21);
+      p.w = (v & 0x3FFF) + 1;
+      p.h = ((v >> 14) & 0x3FFF) + 1;
+    }
+  }
+}
+
+// Short name of the format, for the error screen.
+static void picKind(const PicInfo &p, char *out, size_t cap) {
+  const char *s = "Unknown file type";
+  if (p.type == PT_JPEG) {
+    if (!p.sof) s = "JPEG, no frame header";
+    else if (p.comps == 4) s = "CMYK 4-ch JPEG";
+    else if (p.sof >= 0xC9) { snprintf(out, cap, "Arithmetic JPEG (SOF%d)", p.sof - 0xC0); return; }
+    else if (p.sof >= 0xC5) { snprintf(out, cap, "Hierarchical JPEG (SOF%d)", p.sof - 0xC0); return; }
+    else if (p.sof == 0xC3) s = "Lossless JPEG (SOF3)";
+    else if (p.prec != 8) s = "12-bit JPEG";
+    else if (p.sof == 0xC2) s = "Progressive JPEG (SOF2)";
+    else if (p.comps == 1) s = "Grayscale JPEG";
+    else s = p.sof == 0xC1 ? "Extended JPEG (SOF1)" : "Baseline JPEG (SOF0)";
+  } else if (p.type == PT_PNG) {
+    s = p.interlace ? "PNG (interlaced)" : "PNG image";
+  } else if (p.type == PT_BMP) s = "BMP image";
+  else if (p.type == PT_GIF) s = "GIF image";
+  else if (p.type == PT_WEBP) s = "WebP image";
+  snprintf(out, cap, "%s", s);
+}
+
+// ------------------------------------------------------- full JPEG decoder
+// For everything the ROM decoder refuses: progressive, grey, CMYK / YCCK,
+// odd sampling, several scans. A large progressive picture does not fit its
+// coefficients in PSRAM, so only the ones needed for the output scale are
+// kept, and if need be the file is read once per horizontal band.
+static const uint8_t JX_ZIG[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+
+static int jxByte(JxDec &j) {
+  if (j.at == j.have) {
+    const size_t r = min((size_t)IO_BUF_SZ, (size_t)(j.src->len - j.src->pos));
+    if (!r || !srcRead(*j.src, ioBuf, r)) return -1;
+    j.have = r;
+    j.at = 0;
+  }
+  return ioBuf[j.at++];
+}
+
+static int jxWord(JxDec &j) {
+  const int a = jxByte(j), b = jxByte(j);
+  return a < 0 || b < 0 ? -1 : (a << 8) | b;
+}
+
+// Entropy bytes, most significant bit first. A marker ends the data: zeros
+// are fed from then on.
+static void jxFill(JxDec &j) {
+  while (j.nbits <= 24) {
+    int b = 0;
+    if (!j.marker) {
+      b = jxByte(j);
+      if (b < 0) {
+        j.eof = true;
+        j.marker = 0xD9;
+        b = 0;
+      } else if (b == 0xFF) {
+        int c = jxByte(j);
+        while (c == 0xFF) c = jxByte(j);
+        if (c != 0) {
+          j.marker = c < 0 ? 0xD9 : c;
+          b = 0;
+        } else {
+          b = 0xFF;
+        }
+      }
+    }
+    j.bits |= (uint32_t)b << (24 - j.nbits);
+    j.nbits += 8;
+  }
+}
+
+static inline void jxDrop(JxDec &j, int n) {
+  j.bits <<= n;
+  j.nbits -= n;
+}
+
+static inline int jxGet(JxDec &j, int n) {           // n <= 16
+  if (!n) return 0;
+  if (j.nbits < n) jxFill(j);
+  const int v = j.bits >> (32 - n);
+  jxDrop(j, n);
+  return v;
+}
+
+static inline int jxExtend(JxDec &j, int s) {
+  const int v = jxGet(j, s);
+  return s && v < (1 << (s - 1)) ? v - (1 << s) + 1 : v;
+}
+
+static int jxSym(JxDec &j, const JxHuff &h) {
+  if (j.nbits < 16) jxFill(j);
+  const uint16_t f = h.fast[j.bits >> 23];
+  if (f) {
+    jxDrop(j, f >> 8);
+    return f & 255;
+  }
+  for (int len = 10; len <= 16; len++) {
+    const int32_t code = j.bits >> (32 - len);
+    if (code < h.maxcode[len]) {
+      jxDrop(j, len);
+      return h.val[(code + h.delta[len]) & 255];
+    }
+  }
+  j.bad = true;
+  return 0;
+}
+
+static bool jxTables(JxDec &j, int len) {             // DHT
+  while (len >= 17) {
+    const int id = jxByte(j);
+    if (id < 0 || (id >> 4) > 1 || (id & 15) > 3) return false;
+    JxHuff &h = j.huff[id >> 4][id & 15];
+    uint8_t count[17];
+    int total = 0;
+    for (int i = 1; i <= 16; i++) {
+      const int c = jxByte(j);
+      if (c < 0) return false;
+      count[i] = c;
+      total += c;
+    }
+    len -= 17;
+    if (total > 256 || total > len) return false;
+    for (int i = 0; i < total; i++) h.val[i] = jxByte(j);
+    len -= total;
+    memset(h.fast, 0, sizeof(h.fast));
+    int32_t code = 0, k = 0;
+    for (int l = 1; l <= 16; l++) {
+      h.delta[l] = k - code;
+      if (code + count[l] > (1 << l)) return false;
+      for (int i = 0; i < count[l]; i++, code++, k++)
+        if (l <= 9)
+          for (int x = 0; x < (1 << (9 - l)); x++) h.fast[(code << (9 - l)) + x] = (l << 8) | h.val[k];
+      h.maxcode[l] = code;
+      code <<= 1;
+    }
+    h.ok = true;
+  }
+  return len == 0;
+}
+
+// One 8x8 block of a scan. `co` is null outside the band being kept.
+static void jxBlock(JxDec &j, JxComp &c, int16_t *co, uint64_t *nz, int ss, int se, int ah,
+                    int al) {
+  if (!j.progressive) {                              // DC and AC together
+    const int t = jxSym(j, j.huff[0][c.td]) & 15;
+    c.pred += jxExtend(j, t);
+    if (co) co[0] = c.pred;
+    for (int k = 1; k < 64;) {
+      const int rs = jxSym(j, j.huff[1][c.ta]), s = rs & 15, r = rs >> 4;
+      if (!s) {
+        if (r != 15) break;
+        k += 16;
+        continue;
+      }
+      k += r;
+      if (k > 63) { j.bad = true; break; }
+      const int v = jxExtend(j, s);
+      if (co && j.keep[k] >= 0) co[j.keep[k]] = v;
+      k++;
+    }
+    return;
+  }
+  if (ss == 0) {                                     // DC scans
+    if (!ah) {
+      const int t = jxSym(j, j.huff[0][c.td]) & 15;
+      c.pred += jxExtend(j, t);
+      if (co) co[0] = c.pred * (1 << al);
+    } else if (jxGet(j, 1) && co) {
+      co[0] += 1 << al;
+    }
+    return;
+  }
+  const int bit = 1 << al;
+  if (!ah) {                                         // AC, first pass
+    if (j.eobrun) { j.eobrun--; return; }
+    for (int k = ss; k <= se;) {
+      const int rs = jxSym(j, j.huff[1][c.ta]), s = rs & 15, r = rs >> 4;
+      if (!s) {
+        if (r < 15) {
+          j.eobrun = (1 << r) - 1;
+          if (r) j.eobrun += jxGet(j, r);
+          return;
+        }
+        k += 16;
+        continue;
+      }
+      k += r;
+      if (k > 63) { j.bad = true; return; }
+      const int v = jxExtend(j, s) * bit;
+      if (co && j.keep[k] >= 0) co[j.keep[k]] = v;
+      *nz |= 1ULL << k;
+      k++;
+    }
+    return;
+  }
+  // AC refinement
+  auto refine = [&](int k) {
+    if (jxGet(j, 1) && co && j.keep[k] >= 0) {
+      int16_t &v = co[j.keep[k]];
+      v += v > 0 ? bit : -bit;
+    }
+  };
+  int k = ss;
+  if (!j.eobrun) {
+    while (k <= se) {
+      const int rs = jxSym(j, j.huff[1][c.ta]);
+      int s = rs & 15, r = rs >> 4, v = 0;
+      if (!s) {
+        if (r < 15) {
+          j.eobrun = 1 << r;
+          if (r) j.eobrun += jxGet(j, r);
+          break;
+        }
+      } else {
+        v = jxGet(j, 1) ? bit : -bit;
+      }
+      for (; k <= se; k++) {
+        if (*nz & (1ULL << k)) { refine(k); continue; }
+        if (r) { r--; continue; }
+        if (v) {
+          if (co && j.keep[k] >= 0) co[j.keep[k]] = v;
+          *nz |= 1ULL << k;
+        }
+        k++;
+        break;
+      }
+      if (j.bad) return;
+    }
+  }
+  if (j.eobrun) {
+    for (; k <= se; k++)
+      if (*nz & (1ULL << k)) refine(k);
+    j.eobrun--;
+  }
+}
+
+static void jxAlive(JxDec &j) {
+  if (millis() - j.polled > 50) {
+    j.polled = millis();
+    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) j.cancel = true;
+    vTaskDelay(1);
+  }
+}
+
+// Skips entropy data up to the next real marker and returns it.
+static int jxNextMarker(JxDec &j) {
+  int m = j.marker;
+  j.marker = 0;
+  j.bits = 0;
+  j.nbits = 0;
+  while (!m || (m >= 0xD0 && m <= 0xD7)) {
+    int b = jxByte(j);
+    if (b < 0) return 0xD9;
+    if (b != 0xFF) { m = 0; continue; }
+    do b = jxByte(j); while (b == 0xFF);
+    m = b < 0 ? 0xD9 : b;
+  }
+  return m;
+}
+
+static bool jxScan(JxDec &j) {                        // SOS
+  const int len = jxWord(j), ns = jxByte(j);
+  if (ns < 1 || ns > j.ncomp || len != 6 + 2 * ns) return false;
+  JxComp *sc[4];
+  for (int i = 0; i < ns; i++) {
+    const int id = jxByte(j), t = jxByte(j);
+    sc[i] = nullptr;
+    for (int c = 0; c < j.ncomp; c++)
+      if (j.comp[c].id == id) sc[i] = &j.comp[c];
+    if (!sc[i] || t < 0 || (t >> 4) > 3 || (t & 15) > 3) return false;
+    sc[i]->td = t >> 4;
+    sc[i]->ta = t & 15;
+  }
+  const int ss = jxByte(j), se = jxByte(j), a = jxByte(j);
+  const int ah = a >> 4, al = a & 15;
+  if (a < 0) return false;
+  if (j.progressive) {
+    if (se > 63 || ss > se || al > 13 || (ss == 0 && se != 0) || (ss && ns != 1)) return false;
+  }
+  for (int i = 0; i < ns; i++) {
+    const bool needDc = !j.progressive || (ss == 0 && !ah), needAc = !j.progressive || ss > 0;
+    if ((needDc && !j.huff[0][sc[i]->td].ok) || (needAc && !j.huff[1][sc[i]->ta].ok)) return false;
+  }
+  j.bits = 0;
+  j.nbits = 0;
+  j.marker = 0;
+  j.eobrun = 0;
+  for (int c = 0; c < j.ncomp; c++) j.comp[c].pred = 0;
+  if (j.progressive && ss && j.N == 1) return true;  // 1/8 scale uses DC only
+
+  const uint32_t across = ns == 1 ? sc[0]->sw : j.mcux, down = ns == 1 ? sc[0]->sh : j.mcuy;
+  const int per = j.N * j.N;
+  uint32_t left = j.restart;
+  uint64_t none = 0;
+  for (uint32_t my = 0; my < down; my++) {
+    for (uint32_t mx = 0; mx < across; mx++) {
+      if (j.restart && !left) {                      // RSTn
+        while (!j.marker) {
+          const int b = jxByte(j);
+          if (b < 0) return true;
+          if (b != 0xFF) continue;
+          int c = jxByte(j);
+          while (c == 0xFF) c = jxByte(j);
+          if (c) j.marker = c < 0 ? 0xD9 : c;
+        }
+        if (j.marker < 0xD0 || j.marker > 0xD7) return true;
+        j.marker = 0;
+        j.bits = 0;
+        j.nbits = 0;
+        j.eobrun = 0;
+        for (int c = 0; c < j.ncomp; c++) j.comp[c].pred = 0;
+        left = j.restart;
+      }
+      for (int i = 0; i < ns; i++) {
+        JxComp &c = *sc[i];
+        const int bh = ns == 1 ? 1 : c.h, bv = ns == 1 ? 1 : c.v;
+        for (int y = 0; y < bv; y++)
+          for (int x = 0; x < bh; x++) {
+            const uint32_t bx = ns == 1 ? mx : mx * c.h + x, by = ns == 1 ? my : my * c.v + y;
+            int16_t *co = nullptr;
+            if (by >= j.row0 * c.v && by < j.row1 * c.v)
+              co = c.coef + (size_t)((by - j.row0 * c.v) * c.bw + bx) * per;
+            jxBlock(j, c, co, c.nz ? c.nz + (size_t)by * c.bw + bx : &none, ss, se, ah, al);
+          }
+      }
+      if (j.restart) left--;
+      if (j.bad) return false;
+    }
+    jxAlive(j);
+    if (j.cancel) return false;
+    if (j.eof) break;
+  }
+  return true;
+}
+
+// Reads the markers up to the frame header. Fills size and components.
+static bool jxFrame(JxDec &j) {
+  j.src->pos = 0;
+  j.have = j.at = 0;
+  j.restart = 0;
+  j.eof = j.bad = false;
+  j.marker = 0;
+  j.adobe = -1;
+  for (int t = 0; t < 2; t++)
+    for (int i = 0; i < 4; i++) j.huff[t][i].ok = false;
+  return jxWord(j) == 0xFFD8;
+}
+
+// Handles one table or frame marker. Returns false if it is not usable.
+static bool jxSegment(JxDec &j, int m) {
+  if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) return true;
+  int len = jxWord(j) - 2;
+  if (len < 0) return false;
+  if (m == 0xC4) return jxTables(j, len);
+  if (m == 0xDB) {
+    while (len > 64) {
+      const int id = jxByte(j);
+      if (id < 0 || (id & 15) > 3 || (id >> 4) > 1) return false;
+      for (int k = 0; k < 64; k++) j.q[id & 15][JX_ZIG[k]] = (id >> 4) ? jxWord(j) : jxByte(j);
+      len -= (id >> 4) ? 129 : 65;
+    }
+    return len == 0;
+  }
+  if (m == 0xDD && len == 2) {
+    j.restart = jxWord(j);
+    return true;
+  }
+  if (m >= 0xC0 && m <= 0xC2) {
+    if (jxByte(j) != 8) return false;
+    j.h = jxWord(j);
+    j.w = jxWord(j);
+    j.ncomp = jxByte(j);
+    j.progressive = m == 0xC2;
+    if (!j.w || !j.h || !(j.ncomp == 1 || j.ncomp == 3 || j.ncomp == 4) || len != 6 + 3 * j.ncomp)
+      return false;
+    j.hmax = j.vmax = 1;
+    for (int i = 0; i < j.ncomp; i++) {
+      JxComp &c = j.comp[i];
+      c.id = jxByte(j);
+      const int s = jxByte(j);
+      c.tq = jxByte(j) & 3;
+      c.h = s >> 4;
+      c.v = s & 15;
+      if (j.ncomp == 1) c.h = c.v = 1;               // sampling is meaningless alone
+      if (s < 0 || c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4) return false;
+      j.hmax = max(j.hmax, (int)c.h);
+      j.vmax = max(j.vmax, (int)c.v);
+    }
+    j.mcux = (j.w + 8 * j.hmax - 1) / (8 * j.hmax);
+    j.mcuy = (j.h + 8 * j.vmax - 1) / (8 * j.vmax);
+    for (int i = 0; i < j.ncomp; i++) {
+      JxComp &c = j.comp[i];
+      c.bw = j.mcux * c.h;
+      c.bh = j.mcuy * c.v;
+      c.sw = (((j.w * c.h + j.hmax - 1) / j.hmax) + 7) / 8;
+      c.sh = (((j.h * c.v + j.vmax - 1) / j.vmax) + 7) / 8;
+    }
+    return true;
+  }
+  if (m == 0xEE && len >= 12) {
+    uint8_t a[12];
+    for (uint8_t &b : a) b = jxByte(j);
+    if (!memcmp(a, "Adobe", 5)) j.adobe = a[11];
+    len -= 12;
+  }
+  while (len--)
+    if (jxByte(j) < 0) return false;
+  return true;
+}
+
+static void jxIdct(const JxDec &j, const int16_t *co, const uint16_t *q, uint8_t *out,
+                   uint32_t stride) {
+  const int N = j.N;
+  float f[64], t[64];
+  bool flat = true;
+  for (int v = 0, i = 0; v < N; v++)
+    for (int u = 0; u < N; u++, i++) {
+      f[i] = (float)co[i] * q[v * 8 + u];
+      if (i && co[i]) flat = false;
+    }
+  if (flat) {
+    const int p = constrain((int)(f[0] / 8.0f + 128.5f), 0, 255);
+    for (int y = 0; y < N; y++) memset(out + y * stride, p, N);
+    return;
+  }
+  for (int v = 0; v < N; v++)
+    for (int x = 0; x < N; x++) {
+      float s = 0;
+      for (int u = 0; u < N; u++) s += j.idct[x][u] * f[v * N + u];
+      t[v * N + x] = s;
+    }
+  for (int y = 0; y < N; y++)
+    for (int x = 0; x < N; x++) {
+      float s = 128.5f;
+      for (int v = 0; v < N; v++) s += j.idct[y][v] * t[v * N + x];
+      out[y * stride + x] = s <= 0 ? 0 : s >= 255 ? 255 : (uint8_t)s;
+    }
+}
+
+// Turns the kept band into RGB565 rows of imgBuf.
+static void jxOutput(JxDec &j, const uint16_t *xmap) {
+  const int N = j.N;
+  const bool rgb = j.ncomp == 3 && (j.adobe == 0 || (j.comp[0].id == 'R' && j.comp[1].id == 'G' &&
+                                                     j.comp[2].id == 'B'));
+  for (uint32_t row = j.row0; row < j.row1; row++) {
+    for (int i = 0; i < j.ncomp; i++) {
+      JxComp &c = j.comp[i];
+      for (int v = 0; v < c.v; v++)
+        for (uint32_t bx = 0; bx < c.bw; bx++)
+          jxIdct(j, c.coef + (size_t)(((row - j.row0) * c.v + v) * c.bw + bx) * N * N, j.q[c.tq],
+                 c.plane + (size_t)v * N * c.bw * N + bx * N, c.bw * N);
+    }
+    for (int y = 0; y < j.vmax * N; y++) {
+      const int oy = row * j.vmax * N + y;
+      if (oy >= imgH) break;
+      const uint8_t *line[4] = {};
+      for (int i = 0; i < j.ncomp; i++) {
+        const JxComp &c = j.comp[i];
+        line[i] = c.plane + (size_t)(y * c.v / j.vmax) * c.bw * N;
+      }
+      uint16_t *o = imgBuf + (size_t)oy * imgW;
+      for (int x = 0; x < imgW; x++) {
+        const int a = line[0][xmap[x]];
+        int r = a, g = a, b = a;
+        if (j.ncomp > 1) {
+          const int u = line[1][xmap[imgW + x]], v = line[2][xmap[2 * imgW + x]];
+          if (rgb || (j.ncomp == 4 && j.adobe != 2)) {
+            r = a; g = u; b = v;
+          } else {
+            const int cb = u - 128, cr = v - 128;
+            r = constrain(a + ((91881 * cr) >> 16), 0, 255);
+            g = constrain(a - ((22554 * cb + 46802 * cr) >> 16), 0, 255);
+            b = constrain(a + ((116130 * cb) >> 16), 0, 255);
+          }
+          if (j.ncomp == 4) {                        // Adobe stores inks inverted
+            int k = line[3][xmap[3 * imgW + x]];
+            if (j.adobe < 0) { r = 255 - r; g = 255 - g; b = 255 - b; k = 255 - k; }
+            else if (j.adobe == 2) { r = 255 - r; g = 255 - g; b = 255 - b; }
+            r = div255(r * k);
+            g = div255(g * k);
+            b = div255(b * k);
+          }
+        }
+        o[x] = dither565(r, g, b, x, oy);
+      }
+    }
+    jxAlive(j);
+  }
+}
+
+// *err == nullptr: cancelled.
+static bool jxRun(JxDec &j, const char **err) {
+  *err = "Damaged JPEG header";
+  if (!jxFrame(j)) return false;
+  j.ncomp = 0;
+  while (!j.ncomp) {                                 // up to the frame header
+    const int m = jxNextMarker(j);
+    if (m == 0xD9 || m == 0xDA) return false;
+    if (!jxSegment(j, m)) return false;
+  }
+
+  // Pick the largest scale that fits the screen limits and PSRAM in <= 4 passes.
+  uint32_t ow = 0, oh = 0, rows = 0;
+  size_t nzBytes = 0, rowBytes = 0;
+  const size_t freeNow = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+  for (j.shift = 0; j.shift < 4; j.shift++) {
+    j.N = 8 >> j.shift;
+    ow = (j.w * j.N + 7) / 8;
+    oh = (j.h * j.N + 7) / 8;
+    if (ow > IMG_MAX_W || oh > IMG_MAX_H) continue;
+    nzBytes = rowBytes = 0;
+    for (int i = 0; i < j.ncomp; i++) {
+      if (j.progressive && j.N > 1) nzBytes += (size_t)j.comp[i].bw * j.comp[i].bh * 8;
+      rowBytes += (size_t)j.comp[i].bw * j.comp[i].v * j.N * j.N * 2;
+    }
+    const size_t fixed = (size_t)ow * oh * 2 + nzBytes + 384 * 1024;
+    rows = freeNow > fixed ? (freeNow - fixed) / rowBytes : 0;
+    if (rows && (j.mcuy + rows - 1) / rows <= 4) break;
+  }
+  if (j.shift == 4) { *err = "Too large for PSRAM"; return false; }
+  rows = min(rows, j.mcuy);
+
+  *err = "Out of PSRAM";
+  if (!imgAlloc((size_t)ow * oh * 2)) return false;
+  imgFullW = j.w;
+  imgFullH = j.h;
+  imgW = ow;
+  imgH = oh;
+  memset(imgBuf, 0, (size_t)ow * oh * 2);
+  for (int k = 0; k < 64; k++) {
+    const int u = JX_ZIG[k] & 7, v = JX_ZIG[k] >> 3;
+    j.keep[k] = u < j.N && v < j.N ? v * j.N + u : -1;
+  }
+  for (int x = 0; x < j.N; x++)
+    for (int u = 0; u < j.N; u++)
+      j.idct[x][u] = (u ? 0.5f : 0.35355339f) * cosf((2 * x + 1) * u * 3.14159265f / (2 * j.N));
+
+  uint8_t *nz = nzBytes ? (uint8_t *)heap_caps_malloc(nzBytes, MALLOC_CAP_SPIRAM) : nullptr;
+  uint8_t *coef = (uint8_t *)heap_caps_malloc((size_t)rows * rowBytes, MALLOC_CAP_SPIRAM);
+  uint16_t *xmap = (uint16_t *)heap_caps_malloc((size_t)ow * j.ncomp * 2, MALLOC_CAP_SPIRAM);
+  size_t planeBytes = 0;
+  for (int i = 0; i < j.ncomp; i++)
+    planeBytes += (size_t)j.comp[i].bw * j.comp[i].v * j.N * j.N;
+  uint8_t *plane = (uint8_t *)heap_caps_malloc(planeBytes, MALLOC_CAP_SPIRAM);
+  bool ok = coef && xmap && plane && (!nzBytes || nz);
+  if (ok) {
+    size_t nzAt = 0, cAt = 0, pAt = 0;
+    for (int i = 0; i < j.ncomp; i++) {
+      JxComp &c = j.comp[i];
+      c.nz = nz ? (uint64_t *)(nz + nzAt) : nullptr;
+      nzAt += (size_t)c.bw * c.bh * 8;
+      c.coef = (int16_t *)(coef + cAt);
+      cAt += (size_t)rows * c.bw * c.v * j.N * j.N * 2;
+      c.plane = plane + pAt;
+      pAt += (size_t)c.bw * c.v * j.N * j.N;
+      for (uint32_t x = 0; x < ow; x++) xmap[i * ow + x] = x * c.h / j.hmax;
+    }
+    for (j.row0 = 0; ok && j.row0 < j.mcuy; j.row0 += rows) {
+      j.row1 = min(j.row0 + rows, j.mcuy);
+      memset(coef, 0, (size_t)rows * rowBytes);
+      if (nz) memset(nz, 0, nzBytes);
+      ok = jxFrame(j);
+      int scans = 0;
+      while (ok && !j.cancel) {
+        const int m = jxNextMarker(j);
+        if (m == 0xD9) break;
+        if (m == 0xDA) {
+          ok = jxScan(j);
+          if (ok) scans++;
+        } else {
+          ok = jxSegment(j, m);
+        }
+      }
+      // A file cut short still shows what arrived.
+      if (!ok && scans && (j.eof || j.bad) && !j.cancel) ok = true;
+      *err = "JPEG data is damaged";
+      if (j.cancel || !scans) ok = false;
+      if (ok) jxOutput(j, xmap);
+      if (j.cancel) ok = false;
+    }
+  }
+  if (j.cancel) *err = nullptr;
+  heap_caps_free(plane);
+  heap_caps_free(xmap);
+  heap_caps_free(coef);
+  heap_caps_free(nz);
+  return ok;
+}
+
+static bool loadJpegFull(ByteSrc &src, const char **err) {
+  JxDec *j = (JxDec *)heap_caps_calloc(1, sizeof(JxDec), MALLOC_CAP_SPIRAM);
+  if (!j) { *err = "Out of PSRAM"; return false; }
+  j->src = &src;
+  j->polled = millis();
+  const bool ok = jxRun(*j, err);
+  heap_caps_free(j);
+  if (!ok) imgFree();
+  return ok;
+}
+
+// ------------------------------------------------------------- PNG decoder
+// Not interlaced. Inflated through a 32 KB window by the ROM's tinfl, row by
+// row, so the file and the raw image are never held in memory. Transparent
+// parts are shown on white.
+#if HAS_TINFL
+static void pngRow(PngState &p) {
+  uint8_t *c = p.cur + 1;
+  const uint8_t *u = p.prev + 1;
+  const int filter = p.cur[0], bpp = p.bpp;
+  for (uint32_t i = 0; i < p.rowBytes; i++) {
+    const int a = i >= (uint32_t)bpp ? c[i - bpp] : 0, b = u[i];
+    const int d = i >= (uint32_t)bpp ? u[i - bpp] : 0;
+    if (filter == 1) c[i] += a;
+    else if (filter == 2) c[i] += b;
+    else if (filter == 3) c[i] += (a + b) >> 1;
+    else if (filter == 4) {
+      const int pa = abs(b - d), pb = abs(a - d), pc = abs(a + b - 2 * d);
+      c[i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : d;
+    }
+  }
+  if (p.y % p.f == 0 && p.y / p.f < p.oh) {
+    const uint32_t oy = p.y / p.f;
+    uint16_t *o = imgBuf + (size_t)oy * p.ow;
+    const int step = p.depth == 16 ? 2 : 1;
+    for (uint32_t ox = 0; ox < p.ow; ox++) {
+      const uint32_t x = ox * p.f;
+      int r, g, b, a = 255;
+      if (p.depth < 8) {
+        const uint32_t bit = x * p.depth;
+        const int mask = (1 << p.depth) - 1;
+        const int v = (c[bit >> 3] >> (8 - p.depth - (bit & 7))) & mask;
+        if (p.ctype == 3) { r = p.pal[v * 4]; g = p.pal[v * 4 + 1]; b = p.pal[v * 4 + 2]; a = p.pal[v * 4 + 3]; }
+        else r = g = b = v * 255 / mask;
+      } else {
+        const uint8_t *s = c + (size_t)x * p.chans * step;
+        if (p.ctype == 3) { const uint8_t *e = p.pal + s[0] * 4; r = e[0]; g = e[1]; b = e[2]; a = e[3]; }
+        else if (p.ctype == 0) r = g = b = s[0];
+        else if (p.ctype == 4) { r = g = b = s[0]; a = s[step]; }
+        else {
+          r = s[0]; g = s[step]; b = s[2 * step];
+          if (p.ctype == 6) a = s[3 * step];
+        }
+      }
+      if (a != 255) {
+        r = div255(r * a + 255 * (255 - a));
+        g = div255(g * a + 255 * (255 - a));
+        b = div255(b * a + 255 * (255 - a));
+      }
+      o[ox] = dither565(r, g, b, ox, oy);
+    }
+  }
+  p.y++;
+  uint8_t *t = p.prev;
+  p.prev = p.cur;
+  p.cur = t;
+}
+#endif
+
+static bool loadPng(ByteSrc &src, const char **err) {
+#if HAS_TINFL
+  uint8_t h[25];
+  *err = "Truncated header";
+  if (!srcAt(src, 8, h, sizeof(h)) || be32(h) != 13 || memcmp(h + 4, "IHDR", 4)) return false;
+  if (h[20]) { *err = "PNG page (interlaced/unsupported)"; return false; }
+  PngState *p = (PngState *)heap_caps_calloc(1, sizeof(PngState), MALLOC_CAP_SPIRAM);
+  if (!p) { *err = "Out of PSRAM"; return false; }
+  p->w = be32(h + 8);
+  p->h = be32(h + 12);
+  p->depth = h[16];
+  p->ctype = h[17];
+  const int d = p->depth, t = p->ctype;
+  p->chans = t == 2 ? 3 : t == 4 ? 2 : t == 6 ? 4 : 1;
+  const bool good = (t == 0 && (d == 1 || d == 2 || d == 4 || d == 8 || d == 16)) ||
+                    (t == 3 && (d == 1 || d == 2 || d == 4 || d == 8)) ||
+                    ((t == 2 || t == 4 || t == 6) && (d == 8 || d == 16));
+  if (!good || h[18] || h[19] || !p->w || !p->h || p->w > 16384 || p->h > 16384) {
+    *err = "PNG type not supported";
+    heap_caps_free(p);
+    return false;
+  }
+  p->f = 1;
+  while ((uint64_t)(p->w / p->f) * (p->h / p->f) > IMG_MAX_PIXELS) p->f++;
+  p->ow = p->w / p->f;
+  p->oh = p->h / p->f;
+  p->rowBytes = (p->w * p->chans * p->depth + 7) / 8;
+  p->bpp = max(1, p->chans * p->depth / 8);
+  for (int i = 0; i < 256; i++) p->pal[i * 4 + 3] = 255;
+
+  tinfl_decompressor *z =
+      (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM);
+  uint8_t *dict = (uint8_t *)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
+  uint8_t *a = (uint8_t *)heap_caps_calloc(1, p->rowBytes + 1, MALLOC_CAP_SPIRAM);
+  uint8_t *b = (uint8_t *)heap_caps_calloc(1, p->rowBytes + 1, MALLOC_CAP_SPIRAM);
+  p->cur = a;
+  p->prev = b;
+  bool ok = false;
+  if (!z || !dict || !a || !b || !p->ow || !p->oh || !imgAlloc((size_t)p->ow * p->oh * 2)) {
+    *err = "Out of PSRAM";
+  } else {
+    memset(imgBuf, 0, (size_t)p->ow * p->oh * 2);
+    tinfl_init(z);
+    uint32_t at = 33, polled = millis();              // first chunk after IHDR
+    size_t ofs = 0;
+    bool stop = false;
+    *err = "Truncated PNG";
+    while (!stop && p->y < p->h) {
+      uint8_t ch[8];
+      if (at > src.len || !srcAt(src, at, ch, 8)) break;
+      uint32_t len = be32(ch);
+      if (len > src.len - at - 8 || !memcmp(ch + 4, "IEND", 4)) break;
+      const uint32_t next = at + 12 + len;
+      if (!memcmp(ch + 4, "PLTE", 4) && len <= 768 && srcRead(src, ioBuf, len)) {
+        for (uint32_t i = 0; i < len / 3; i++) memcpy(p->pal + i * 4, ioBuf + i * 3, 3);
+      } else if (!memcmp(ch + 4, "tRNS", 4) && t == 3 && len <= 256 && srcRead(src, ioBuf, len)) {
+        for (uint32_t i = 0; i < len; i++) p->pal[i * 4 + 3] = ioBuf[i];
+      } else if (!memcmp(ch + 4, "IDAT", 4)) {
+        while (len && !stop && p->y < p->h) {
+          const size_t have = min((size_t)len, (size_t)IO_BUF_SZ);
+          if (!srcRead(src, ioBuf, have)) { *err = "Read error"; stop = true; break; }
+          len -= have;
+          size_t used = 0;
+          for (;;) {
+            size_t in = have - used, out = 32768 - ofs;
+            const tinfl_status s = tinfl_decompress(
+                z, ioBuf + used, &in, dict, dict + ofs, &out,
+                TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_HAS_MORE_INPUT);
+            used += in;
+            for (size_t n = 0; n < out && p->y < p->h;) {
+              const size_t take = min(out - n, (size_t)(p->rowBytes + 1 - p->got));
+              memcpy(p->cur + p->got, dict + ofs + n, take);
+              p->got += take;
+              n += take;
+              if (p->got == p->rowBytes + 1) {
+                pngRow(*p);
+                p->got = 0;
+              }
+            }
+            ofs = (ofs + out) & 32767;
+            if (s < 0) { *err = "Bad PNG data"; stop = true; }
+            if (s == TINFL_STATUS_DONE) stop = true;
+            if (stop || p->y >= p->h || s == TINFL_STATUS_NEEDS_MORE_INPUT) break;
+          }
+          if (millis() - polled > 50) {
+            polled = millis();
+            if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) { *err = nullptr; stop = true; }
+            vTaskDelay(1);
+          }
+        }
+      }
+      at = next;
+    }
+    ok = p->y == p->h && *err;
+    if (ok) {
+      imgFullW = p->w;
+      imgFullH = p->h;
+      imgW = p->ow;
+      imgH = p->oh;
+    }
+  }
+  heap_caps_free(a);
+  heap_caps_free(b);
+  heap_caps_free(dict);
+  heap_caps_free(z);
+  heap_caps_free(p);
+  if (!ok) imgFree();
+  return ok;
+#else
+  *err = "PNG needs ROM inflate";
+  return false;
+#endif
+}
+
+// Baseline colour JPEGs go through the ROM's TJpgDec: it reads the file in small
+// pieces (no 8 MB input buffer), saturates every colour channel, and can shrink
+// by 1/2, 1/4 or 1/8 while decoding. Everything else goes to loadJpegFull().
 static UINT jpgIn(JDEC *jd, BYTE *buf, UINT n) {
   JpegSrc *s = (JpegSrc *)jd->device;
   UINT done = 0;
@@ -1550,52 +2481,27 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
   return s->cancel ? 0 : 1;
 }
 
-// Fallback for what the ROM decoder rejects (greyscale, unusual sampling):
-// esp_new_jpeg with the whole file in PSRAM, up to 1600x1200.
-static bool loadJpegSimd(ByteSrc &src, const char **err) {
-  const size_t sz = src.len;
-  src.pos = 0;
-  uint8_t *in = (uint8_t *)heap_caps_aligned_alloc(16, (sz + 15) & ~(size_t)15, MALLOC_CAP_SPIRAM);
-  bool ok = false;
-  if (!in) *err = "Out of PSRAM";
-  else if (!srcRead(src, in, sz)) *err = "Read error";
-  else {
-    jpeg_dec_io_t io = {};
-    jpeg_dec_header_info_t info = {};
-    io.inbuf = in;
-    io.inbuf_len = sz;
-    int need = 0;
-    if (jpeg_dec_parse_header(jpeg, &io, &info) != JPEG_ERR_OK) *err = "Progressive/unsupported";
-    else if ((uint32_t)info.width * info.height > IMG_MAX_PIXELS) *err = "Too big for this type";
-    else if (jpeg_dec_get_outbuf_len(jpeg, &need) != JPEG_ERR_OK) *err = "JPEG header error";
-    else if (!imgAlloc(max((size_t)need, (size_t)info.width * info.height * 2))) *err = "Out of PSRAM";
-    else {
-      io.outbuf = (uint8_t *)imgBuf;
-      if (jpeg_dec_process(jpeg, &io) != JPEG_ERR_OK) *err = "JPEG decode failed";
-      else {
-        imgW = imgFullW = info.width;
-        imgH = imgFullH = info.height;
-        ok = true;
-      }
-    }
-  }
-  heap_caps_free(in);
-  return ok;
-}
-
 // On failure *err says why; *err == nullptr means the user cancelled.
 static bool loadJpeg(ByteSrc &in, const char **err) {
+  static char why[40];
+  const PicInfo &p = picInfo;
   if (!in.len || in.len > IMG_FILE_MAX) { *err = "JPEG over 8 MB"; return false; }
+  if (!p.sof) { *err = "Truncated header"; return false; }
+  if (p.sof > 0xC2 || p.prec != 8 || !(p.comps == 1 || p.comps == 3 || p.comps == 4)) {
+    picKind(p, why, sizeof(why));
+    *err = why;
+    return false;
+  }
+  // The ROM decoder assumes YCbCr, so RGB-coded files skip it.
+  if (p.sof == 0xC2 || p.comps != 3 || p.adobe == 0 || p.rgbIds) return loadJpegFull(in, err);
+
   void *pool = heap_caps_malloc(JPG_POOL, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!pool) { *err = "Out of RAM"; return false; }
-
   in.pos = 0;
   JpegSrc src = {&in, 0, 0, millis(), false};
   JDEC jd;
-  bool ok = false;
-  if (jd_prepare(&jd, jpgIn, pool, JPG_POOL, &src) != JDR_OK) {      // header only
-    ok = loadJpegSimd(in, err);
-  } else {
+  bool ok = false, retry = true;
+  if (jd_prepare(&jd, jpgIn, pool, JPG_POOL, &src) == JDR_OK) {      // header only
     int scale = 0;                   // smallest shrink that fits 1600x1200
     while (scale < 3 && ((jd.width >> scale) > IMG_MAX_W || (jd.height >> scale) > IMG_MAX_H))
       scale++;
@@ -1608,13 +2514,15 @@ static bool loadJpeg(ByteSrc &in, const char **err) {
     else {
       memset(imgBuf, 0, (size_t)imgW * imgH * 2);
       const JRESULT r = jd_decomp(&jd, jpgOut, scale);
-      if (src.cancel) *err = nullptr;
-      else if (r != JDR_OK) *err = "JPEG decode failed";
-      else ok = true;
+      if (src.cancel) { *err = nullptr; retry = false; }
+      else if (r == JDR_OK) ok = true;
     }
   }
   heap_caps_free(pool);
-  if (!ok) imgFree();
+  if (!ok) {
+    imgFree();
+    if (retry) ok = loadJpegFull(in, err);
+  }
   return ok;
 }
 
@@ -1690,6 +2598,47 @@ static bool loadBmp(ByteSrc &src, const char **err) {
   return ok;
 }
 
+// Picks the decoder from the file's own header. *err == nullptr: cancelled.
+static bool loadPicture(ByteSrc &src, const char **err) {
+  picProbe(src, picInfo);
+  src.pos = 0;
+  switch (picInfo.type) {
+    case PT_JPEG: return loadJpeg(src, err);
+    case PT_BMP:  return loadBmp(src, err);
+    case PT_PNG:  return loadPng(src, err);
+    case PT_GIF:  *err = "GIF image"; return false;
+    case PT_WEBP: *err = "WebP image"; return false;
+    default:      *err = src.len < 32 ? "Truncated header" : "Unknown file type"; return false;
+  }
+}
+
+static void sizeText(char *out, size_t cap, uint64_t b);
+
+// Why a picture cannot be shown, with what its header says.
+static void picError(const std::string &title, const char *why) {
+  const Canvas c = screenCv();
+  cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
+  cvFill(c, 0, 0, SCR_W, 24, 0xA000);
+  cvUtf8(c, 6, 3, fitText(title, 306, true, 6), C_WHITE, true);
+  cvGlyphs(c, 8, 44, "Cannot show this picture", C_GRAY);
+  const bool big = textW(why, true) <= 304;
+  cvUtf8(c, 8, 66, why, C_YELLOW, big);
+  if (picInfo.bytes) {
+    char kind[48], size[12], line[64];
+    picKind(picInfo, kind, sizeof(kind));
+    cvGlyphs(c, 8, 100, kind, C_WHITE);
+    sizeText(size, sizeof(size), picInfo.bytes);
+    if (picInfo.w && picInfo.h)
+      snprintf(line, sizeof(line), "%lu x %lu pixels, %s", (unsigned long)picInfo.w,
+               (unsigned long)picInfo.h, size);
+    else
+      snprintf(line, sizeof(line), "size unknown, %s", size);
+    cvGlyphs(c, 8, 118, line, C_WHITE);
+  }
+  cvGlyphs(c, 8, 220, "O: back     L1 / R1: previous / next", C_GRAY);
+  blit(0, SCR_H);
+}
+
 static float imgFit() {
   return fminf(320.0f / imgW, 240.0f / imgH);
 }
@@ -1745,6 +2694,7 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
   }
   if (info) {                                      // composed before the blit
     char size[24], line[54];
+    int textX = 4;
     if (imgW != imgFullW || imgH != imgFullH)
       snprintf(size, sizeof(size), "%dx%d>%dx%d", imgFullW, imgFullH, imgW, imgH);
     else
@@ -1752,10 +2702,15 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
     if (pages)
       snprintf(line, sizeof(line), "page %d / %d  %s  %dx  %s", page + 1, pages, size, v.zoom, src);
     else
-      snprintf(line, sizeof(line), "%-20.20s %s %dx %s", name, size, v.zoom, src);
+      snprintf(line, sizeof(line), "%s %dx %s", size, v.zoom, src);
     const Canvas c = {o, 0, 0, SCR_W, SCR_H};
     cvStipple(c, SCR_H - INFO_H, SCR_H);
-    cvText(c, 4, SCR_H - INFO_H + 1, line);
+    if (!pages) {
+      const std::string title = fitText(name, 310 - (int)strlen(line) * FONT_W, false, 6);
+      cvUtf8(c, 4, SCR_H - INFO_H - 1, title, C_WHITE, false);
+      textX = 10 + textW(title, false);
+    }
+    cvText(c, textX, SCR_H - INFO_H + 1, line);
   }
   gfx->draw16bitRGBBitmap(0, 0, o, 320, 240);
 }
@@ -1879,18 +2834,19 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
 static PlayResult viewImage(const std::string &path, const char *name) {
   const char *err = "";
   message("Loading image...");
+  picInfo = {};
   bool ok = false;
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) err = "Cannot open file";
   else {
     const off_t sz = lseek(fd, 0, SEEK_END);
     ByteSrc src = {fd, nullptr, 0, sz > 0 ? (uint32_t)sz : 0, 0};
-    ok = hasExt(name, ".bmp") ? loadBmp(src, &err) : loadJpeg(src, &err);
+    ok = loadPicture(src, &err);
     ::close(fd);
   }
   if (!ok) {
     if (!err) return PLAY_STOP;
-    message("Cannot show image", err);
+    picError(name, err);
     return PLAY_BAD;
   }
   return imgShow(path, name, 0, 0);
@@ -1981,7 +2937,7 @@ static bool cbzList(ByteSrc &zip, std::vector<ZipPage> &pages, const char **err)
     if (pages.size() >= CBZ_MAX_PAGES) break;
   }
   heap_caps_free(dir);
-  if (pages.empty()) { *err = "No JPG/BMP pages"; return false; }
+  if (pages.empty()) { *err = "No picture pages"; return false; }
   std::sort(pages.begin(), pages.end(),
             [](const ZipPage &a, const ZipPage &b) { return naturalLess(a.name, b.name); });
   return true;
@@ -2022,14 +2978,14 @@ static bool cbzInflate(ByteSrc &in, uint8_t *out, uint32_t outLen, const char **
 // Decodes one page into imgBuf. *err == nullptr: cancelled.
 static bool cbzLoad(ByteSrc &zip, const ZipPage &p, const char **err) {
   uint8_t h[30];
+  picInfo = {};
   zip.pos = p.lho;
   if (!srcRead(zip, h, sizeof(h)) || rd32(h) != 0x04034B50) { *err = "Bad ZIP entry"; return false; }
   const uint64_t data = (uint64_t)p.lho + 30 + rd16(h + 26) + rd16(h + 28);
   if (data + p.csize > zip.len) { *err = "Truncated archive"; return false; }
   if (p.flags & 1) { *err = "Encrypted page"; return false; }
-  const bool bmp = hasExt(p.name.c_str(), ".bmp");
   ByteSrc part = {zip.fd, nullptr, (uint32_t)data, p.csize, 0};
-  if (p.method == 0) return bmp ? loadBmp(part, err) : loadJpeg(part, err);
+  if (p.method == 0) return loadPicture(part, err);
 #if HAS_TINFL
   if (p.method == 8) {
     if (!p.usize || p.usize > IMG_FILE_MAX) { *err = "Page over 8 MB"; return false; }
@@ -2038,7 +2994,7 @@ static bool cbzLoad(ByteSrc &zip, const ZipPage &p, const char **err) {
     bool ok = cbzInflate(part, mem, p.usize, err);
     if (ok) {
       ByteSrc plain = {-1, mem, 0, p.usize, 0};
-      ok = bmp ? loadBmp(plain, err) : loadJpeg(plain, err);
+      ok = loadPicture(plain, err);
     }
     heap_caps_free(mem);
     return ok;
@@ -2079,7 +3035,7 @@ static void viewComic(const std::string &path, const char *name) {
       r = imgShow(path, name, page, n);
     } else {
       if (!err) break;                                  // cancelled
-      message(wait, err);
+      picError(std::string("Page ") + wait, err);
       uint16_t k = 0;
       while (!(k & (PAD_CIRCLE | PAD_SQUARE | PAD_R1 | PAD_L1)) && !usbLost(path)) k = waitMs(100);
       r = (k & PAD_R1) && page + 1 < n ? PLAY_NEXT : (k & PAD_L1) && page > 0 ? PLAY_PREV
@@ -2639,8 +3595,8 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
     char size[12], info[TXT_COLS + 1], total[16];
     txtSizeText(size, sizeof(size), d.bytes);
     cvFill(c, 0, 0, SCR_W, 14, C_NAVY);
-    snprintf(info, sizeof(info), "%-44.44s %8s", name, size);
-    cvGlyphs(c, 1, 1, info, C_WHITE);
+    cvUtf8(c, 1, -1, fitText(name, 262, false, 6), C_WHITE, false);
+    cvGlyphs(c, SCR_W - 2 - (int)strlen(size) * FONT_W, 1, size, C_WHITE);
     snprintf(total, sizeof(total), "%lu%s", (unsigned long)txtAvail(d),
              d.full ? " max" : d.done ? "" : "+");
     unsigned pct = d.size ? (unsigned)((uint64_t)lastEnd * 100 / d.size) : 100;
@@ -3004,8 +3960,8 @@ static void composeHeader() {
   snprintf(tail, sizeof(tail), "%-5s %s BL%3d%%", sort, vol, brightShown());
   const Canvas c = screenCv();
   cvFill(c, 0, 0, SCR_W, 23, C_NAVY);
-  cvFill(c, 0, 23, SCR_W, 1, C_BLACK);
-  cvGlyphs(c, 4, 6, src, C_WHITE);
+  cvFill(c, 0, 23, SCR_W, 1, 0x3A6D);          // divider
+  cvGlyphs(c, 4, 6, src, C_CYAN);
   cvUtf8(c, 34, 4, fitText(path, marks.empty() ? 160 : 106, false, -1), C_WHITE, false);
   if (!marks.empty()) {
     char n[16];
@@ -3015,26 +3971,70 @@ static void composeHeader() {
   cvGlyphs(c, 316 - (int)strlen(tail) * 6, 6, tail, C_WHITE);
 }
 
+static void spaceText(char *out, size_t cap, uint64_t b) {
+  if (b < 1073741824ULL) snprintf(out, cap, "%.1f MB", b / 1048576.0);
+  else snprintf(out, cap, "%.1f GB", b / 1073741824.0);
+}
+
+// One drive on the ROOT screen: name, free space and a used / free bar.
+static void composeDrive(int i) {
+  const Canvas c = screenCv();
+  const int y = LIST_Y + 4 + i * (DRIVE_H + 6);
+  const bool on = i == sel, up = storageMounted((Drive)i);
+  cvFill(c, 2, y, 316, DRIVE_H, on ? C_WHITE : 0x2945);
+  cvFill(c, 4, y + 2, 312, DRIVE_H - 4, on ? C_NAVY : 0x0861);
+  cvUtf8(c, 10, y + 3, entries[i].name, up ? C_WHITE : C_GRAY, true);
+
+  char line[48] = "not mounted", pctText[12] = "";
+  uint16_t color = i == 0 ? C_GREEN : C_CYAN;
+  int fill = 0;
+  if (up) {
+    const Space &s = spaceOf((Drive)i);
+    if (s.valid && s.total) {
+      char a[16], b[16];
+      spaceText(a, sizeof(a), s.freeBytes);
+      spaceText(b, sizeof(b), s.total);
+      snprintf(line, sizeof(line), "%s free of %s", a, b);
+      const uint64_t used = s.total > s.freeBytes ? s.total - s.freeBytes : 0;
+      const unsigned pct = (unsigned)(used * 100 / s.total);
+      if (pct >= 95) color = 0xF800;
+      else if (pct >= 85) color = C_ORANGE;
+      fill = (int)(used * 300 / s.total);
+      if (used && !fill) fill = 1;
+      snprintf(pctText, sizeof(pctText), "%u%% used", pct);
+    } else {
+      snprintf(line, sizeof(line), "mounted, space unknown");
+    }
+  }
+  cvGlyphs(c, 310 - (int)strlen(pctText) * 6, y + 7, pctText, color);
+  cvGlyphs(c, 10, y + 22, line, up ? C_WHITE : C_GRAY);
+  cvFill(c, 10, y + 36, 300, 7, 0x39E7);             // free
+  cvFill(c, 10, y + 36, fill, 7, color);             // used
+}
+
+// The part of the scroll bar between screen rows y0 and y1.
+static void composeScroll(int y0, int y1) {
+  const int n = entries.size(), h = ROWS * ROW_H;
+  if (cwd.empty() || n <= ROWS) return;
+  const int first = (sel / ROWS) * ROWS;
+  const int a = LIST_Y + first * h / n, b = LIST_Y + min(n, first + ROWS) * h / n;
+  const Canvas c = screenCv();
+  cvFill(c, 317, y0, 3, y1 - y0, 0x2945);
+  const int from = max(a, y0), to = min(max(b, a + 4), y1);
+  if (to > from) cvFill(c, 317, from, 3, to - from, C_CYAN);
+}
+
 static bool composeRow(int i) {
+  if (cwd.empty()) {
+    if (i < 0 || i >= (int)entries.size()) return false;
+    composeDrive(i);
+    return true;
+  }
   int row = i - (sel / ROWS) * ROWS;
   if (row < 0 || row >= ROWS || i >= (int)entries.size()) return false;
   Entry &e = entries[i];
   std::string label = e.name;
   if (e.type == E_DIR) label += "/";
-  if (e.type == E_DRIVE) {
-    label += i == 0 ? "  " : " ";
-    if (!storageMounted((Drive)i)) {
-      label += "not mounted";
-    } else if (spaceOf((Drive)i).valid) {
-      char a[12], b[12];
-      sizeText(a, sizeof(a), space[i].freeBytes);
-      sizeText(b, sizeof(b), space[i].total);
-      label += std::string(a) + "/" + b;           // free / total
-    } else {
-      label += "mounted";
-    }
-  }
-
   // From the resume ring: time left, book line or comic page.
   char badge[14] = "";
   const FileKind kind = e.type == E_FILE ? kindOf(e.name.c_str()) : K_NONE;
@@ -3056,7 +4056,8 @@ static bool composeRow(int i) {
     }
   }
   const int badgeW = strlen(badge) * 6;
-  label = fitText(label, badgeW ? 320 - 4 - badgeW - 8 : 312, true, 0);
+  const int edge = (int)entries.size() > ROWS ? 316 : 320;     // scroll bar
+  label = fitText(label, badgeW ? edge - 8 - badgeW - 12 : edge - 8, true, 0);
 
   int y = LIST_Y + row * ROW_H;
   uint16_t fg = e.type == E_DIR || e.type == E_UP ? C_YELLOW : C_WHITE;
@@ -3073,7 +4074,11 @@ static bool composeRow(int i) {
   cvFill(c, 0, y, SCR_W, ROW_H, bg);
   if (marked) cvFill(c, 0, y + 1, 3, ROW_H - 2, fg);
   cvUtf8(c, 4, y, label, fg, true);
-  if (badgeW) cvGlyphs(c, 316 - badgeW, y + 4, badge, badgeFg);
+  if (badgeW) {                                    // resume position, as a badge
+    cvFill(c, edge - badgeW - 8, y + 2, badgeW + 6, ROW_H - 4, i == sel ? 0xD69A : 0x18E3);
+    cvGlyphs(c, edge - badgeW - 5, y + 3, badge, badgeFg);
+  }
+  composeScroll(y, y + ROW_H);
   return true;
 }
 
@@ -3087,11 +4092,22 @@ static void composeFooter() {
   if (!clip.paths.empty())
     used = snprintf(right, sizeof(right), "%s %u  ", clip.move ? "MOVE" : "COPY",
                     (unsigned)clip.paths.size());
-  if (!cwd.empty())
+  if (!cwd.empty()) {
+    if (sel >= 0 && sel < (int)entries.size() && entries[sel].type == E_FILE) {
+      Entry &e = entries[sel];
+      if (!e.sized) {
+        e.size = fileSizeOf(cwd + "/" + e.name);
+        e.sized = true;
+      }
+      char sz[12];
+      sizeText(sz, sizeof(sz), e.size);
+      used += snprintf(right + used, sizeof(right) - used, "%s  ", sz);
+    }
     snprintf(right + used, sizeof(right) - used, "%d/%d%s", sel, (int)entries.size() - 1,
              listCut ? "+" : "");
+  }
 
-  std::string text = cwd.empty() ? "X open   L2/R2 light" : "L3 mark  START menu";
+  std::string text = cwd.empty() ? "X open   L2/R2 light   F10 boot menu" : "L3 mark  START menu";
   uint16_t color = C_GRAY;
   if (footNote) {
     text = footNote;
@@ -3112,7 +4128,9 @@ static void drawHeader() {
 }
 
 static void drawRow(int i) {
-  if (composeRow(i)) blit(LIST_Y + (i % ROWS) * ROW_H, ROW_H);
+  if (!composeRow(i)) return;
+  if (cwd.empty()) blit(LIST_Y + 4 + i * (DRIVE_H + 6), DRIVE_H);
+  else blit(LIST_Y + (i % ROWS) * ROW_H, ROW_H);
 }
 
 static void drawFooter() {
@@ -3126,6 +4144,7 @@ static void composeBrowser() {
   composeHeader();
   const int first = (sel / ROWS) * ROWS;
   for (int i = first; i < first + ROWS; i++) composeRow(i);
+  composeScroll(LIST_Y, LIST_Y + ROWS * ROW_H);
   composeFooter();
 }
 
@@ -3201,7 +4220,13 @@ static void playFrom(int row) {
                  : hasExt(name.c_str(), ".wav") ? playWav(path, name.c_str())
                                                 : playAvi(path, name.c_str());
     if (r == PLAY_BAD) {
-      uint16_t k = waitMs(2500);
+      uint16_t k = 0;
+      if (kind == K_IMG) {             // the reason stays up until a button
+        while (!(k & (PAD_CIRCLE | PAD_SQUARE | PAD_R1 | PAD_L1)) && !usbLost(path)) k = waitMs(100);
+        if (usbLost(path)) break;
+      } else {
+        k = waitMs(2500);
+      }
       if ((k & (PAD_CIRCLE | PAD_SQUARE)) || ++bad >= files) break;
       if (k & PAD_R1) dir = 1;
       if (k & PAD_L1) dir = -1;
@@ -3369,10 +4394,11 @@ static int popup(const char *title, const char *note, const char *const *items, 
   const int h = 40 + n * 18 + (all ? 12 : 0), y = (SCR_H - h) / 2;
   const Canvas cv = screenCv();
   composeBrowser();
-  cvFill(cv, 12, y, 296, h, C_WHITE);
+  cvFill(cv, 12, y, 296, h, C_CYAN);
   cvFill(cv, 13, y + 1, 294, h - 2, C_NAVY);
   cvUtf8(cv, 20, y + 3, fitText(title, 280, true, 0), C_YELLOW, true);
-  cvUtf8(cv, 20, y + 22, fitText(note, 280, false, 8), C_CYAN, false);
+  cvUtf8(cv, 20, y + 20, fitText(note, 280, false, 8), C_CYAN, false);
+  cvFill(cv, 16, y + 36, 288, 1, 0x3A6D);
   int at = 0;
   bool dirty = true, first = true;
   Repeat r = {0, 0};
@@ -4116,7 +5142,7 @@ void setup() {
   if (!audioOpen()) fatal("I2S");
 
   xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(displayTask, "display", 6144, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(displayTask, "display", 8192, nullptr, 2, nullptr, 0);
 
   message("Checking SD card", "and USB drive...");
   storageBegin(3000);
