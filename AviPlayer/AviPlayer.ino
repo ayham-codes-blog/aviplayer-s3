@@ -52,6 +52,7 @@
 #include "Font6x12.h"
 #include "FontArabic.h"
 #include "Ps2Kbd.h"
+#include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
 
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
@@ -94,6 +95,9 @@
 #define TXT_COLS_AR    39                      // 8 px font, rows with Arabic
 #define HTML_MAX       (3UL * 1024 * 1024)     // stripped book text kept in PSRAM
 #define HTML_HEADING   0x01                    // marks an <h1>..<h3> line
+#define HTML_CHAPTER   0x02                    // start of an EPUB spine item
+#define EPUB_ITEM_MAX  (2UL * 1024 * 1024)     // largest chapter / OPF inflated
+#define EPUB_FILES_MAX 4000
 #define CBZ_MAX_PAGES  1000
 #define CBZ_DIR_MAX    (512UL * 1024)          // ZIP central directory
 
@@ -166,7 +170,7 @@ struct Shot {
 // One remembered position. Unused fields are zero.
 struct ResumeEntry {
   uint64_t key;                      // hash of drive + path + file size
-  uint32_t elapsedSec, totalSec;     // .avi / .wav
+  uint32_t elapsedSec, totalSec;     // .avi / .wav / .mp3
   uint32_t lineIndex;                // text and HTML books
   uint32_t pageIndex;                // .cbz comics
 };
@@ -221,7 +225,13 @@ struct HtmlStrip {
   char name[12], ent[12], quote, last;
   const char *raw;                   // element whose content is skipped
   bool space, glue, pre;
+  // EPUB only: all false / unused for plain .html files
+  bool epub, chapter, capture;
+  uint8_t srcLen;
+  char src[64], tail[5];             // <img src>: file name, last 5 characters
 };
+struct EpubBook { std::vector<ZipPage> files; std::vector<int> spine; };
+struct SpaceMem { uint64_t total, freeBytes; };     // ROOT bars, kept in NVS
 struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
 struct Canvas { uint16_t *px; int x, y, w, h; };
@@ -243,6 +253,7 @@ struct TextDoc {
   uint32_t memCap, outLen, srcPos, srcLen;
   bool srcDone, cut;
   HtmlStrip html;
+  EpubBook *book;                    // non-null: .epub, stripped spine by spine
 };
 struct TextPos { uint32_t line; int sub; };          // sub = wrapped row
 struct Clip { std::vector<std::string> paths; bool move; Drive drive; uint32_t gen; };
@@ -355,12 +366,12 @@ static bool hasExt(const char *n, const char *ext) {
 }
 
 static FileKind kindOf(const char *n) {
-  if (hasExt(n, ".avi") || hasExt(n, ".wav")) return K_AV;
+  if (hasExt(n, ".avi") || hasExt(n, ".wav") || hasExt(n, ".mp3")) return K_AV;
   if (hasExt(n, ".jpg") || hasExt(n, ".jpeg") || hasExt(n, ".bmp") || hasExt(n, ".png") ||
       hasExt(n, ".gif") || hasExt(n, ".webp")) return K_IMG;
   if (hasExt(n, ".cbz")) return K_CBZ;
   for (const char *e : {".txt", ".md", ".csv", ".ini", ".log", ".json", ".xml",
-                        ".htm", ".html", ".xhtml"})
+                        ".htm", ".html", ".xhtml", ".epub"})
     if (hasExt(n, e)) return K_TXT;
   return K_NONE;
 }
@@ -1457,6 +1468,8 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   return result;
 }
 
+static uint32_t be32(const uint8_t *p);
+
 // --------------------------------------------------------------------- wav
 // Offset of the first sample. WavFile has already validated the file.
 static off_t wavDataStart(int fd) {
@@ -1576,6 +1589,314 @@ static PlayResult playWav(const std::string &path, const char *name) {
   displayWaitIdle();
   audioSilence();
   ::close(fd);
+  PlayResult result = requested(finished);
+  live.a = posMs;
+  live.done = result == PLAY_DONE;
+  saveLive();
+  return result;
+}
+
+// --------------------------------------------------------------------- mp3
+// Appends one code point as UTF-8.
+static void utf8Put(std::string &out, uint32_t cp) {
+  if (cp < 0x80) out += (char)cp;
+  else {
+    if (cp < 0x800) out += (char)(0xC0 | (cp >> 6));
+    else {
+      if (cp < 0x10000) out += (char)(0xE0 | (cp >> 12));
+      else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); }
+      out += (char)(0x80 | ((cp >> 6) & 63));
+    }
+    out += (char)(0x80 | (cp & 63));
+  }
+}
+
+// ID3 text to UTF-8. enc: 0 Latin-1, 1 UTF-16 with BOM, 2 UTF-16BE, 3 UTF-8.
+static std::string id3Text(const uint8_t *p, size_t n, int enc) {
+  std::string out;
+  if (enc == 1 || enc == 2) {
+    bool big = enc == 2;
+    size_t i = 0;
+    if (n >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == 0xFE && p[1] == 0xFF))) {
+      big = p[0] == 0xFE;
+      i = 2;
+    }
+    for (; i + 1 < n; i += 2) {
+      uint32_t c = big ? (p[i] << 8) | p[i + 1] : p[i] | (p[i + 1] << 8);
+      if (!c) break;
+      if (c >= 0xD800 && c < 0xDC00 && i + 3 < n) {
+        const uint32_t lo = big ? (p[i + 2] << 8) | p[i + 3] : p[i + 2] | (p[i + 3] << 8);
+        c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+        i += 2;
+      }
+      utf8Put(out, c);
+    }
+  } else {
+    for (size_t i = 0; i < n && p[i]; i++) {
+      if (enc == 3) out += (char)p[i];
+      else utf8Put(out, p[i]);
+    }
+  }
+  while (!out.empty() && (uint8_t)out.back() <= ' ') out.pop_back();
+  return out;
+}
+
+static bool readAt(int fd, uint32_t pos, void *dst, size_t n) {
+  return lseek(fd, pos, SEEK_SET) >= 0 && ::read(fd, dst, n) == (ssize_t)n;
+}
+
+// Narrows [start, end) to the audio and picks up title / artist.
+static void mp3Tags(int fd, uint32_t &start, uint32_t &end, std::string &title,
+                    std::string &artist) {
+  uint8_t h[10];
+  for (int tags = 0; tags < 4 && start + 10 < end; tags++) {      // leading ID3v2
+    if (!readAt(fd, start, h, 10) || memcmp(h, "ID3", 3)) break;
+    const uint32_t size = ((h[6] & 127) << 21) | ((h[7] & 127) << 14) |
+                          ((h[8] & 127) << 7) | (h[9] & 127);
+    const int ver = h[3], flags = h[5];
+    const uint32_t stop = min((uint64_t)start + 10 + size, (uint64_t)end);
+    uint32_t at = start + 10;
+    if (ver >= 3 && (flags & 0x40) && readAt(fd, at, h, 4))      // extended header
+      at += ver == 4 ? ((h[0] & 127) << 21) | ((h[1] & 127) << 14) | ((h[2] & 127) << 7) | (h[3] & 127)
+                     : be32(h) + 4;
+    const uint32_t hl = ver == 2 ? 6 : 10;
+    for (int frames = 0; ver >= 2 && ver <= 4 && frames < 200 && at + hl <= stop; frames++) {
+      if (!readAt(fd, at, h, hl) || !h[0]) break;
+      uint32_t n = ver == 2 ? (h[3] << 16) | (h[4] << 8) | h[5]
+                 : ver == 3 ? be32(h + 4)
+                 : ((h[4] & 127) << 21) | ((h[5] & 127) << 14) | ((h[6] & 127) << 7) | (h[7] & 127);
+      if (!n || n > stop - at - hl) break;
+      std::string *to = nullptr;
+      if (!memcmp(h, ver == 2 ? "TT2" : "TIT2", ver == 2 ? 3 : 4)) to = &title;
+      if (!memcmp(h, ver == 2 ? "TP1" : "TPE1", ver == 2 ? 3 : 4)) to = &artist;
+      if (to) {
+        uint8_t text[256];
+        const uint32_t take = min(n, (uint32_t)sizeof(text));
+        if (take > 1 && readAt(fd, at + hl, text, take)) *to = id3Text(text + 1, take - 1, text[0]);
+      }
+      at += hl + n;
+    }
+    start = min((uint64_t)start + 10 + size + ((flags & 0x10) ? 10 : 0), (uint64_t)end);
+  }
+  uint8_t v1[128];                                               // trailing ID3v1
+  if (end - start >= 128 && readAt(fd, end - 128, v1, 128) && !memcmp(v1, "TAG", 3)) {
+    if (title.empty()) title = id3Text(v1 + 3, 30, 0);
+    if (artist.empty()) artist = id3Text(v1 + 33, 30, 0);
+    end -= 128;
+  }
+}
+
+static PlayResult playMp3(const std::string &path, const char *name) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  const off_t sz = fd >= 0 ? lseek(fd, 0, SEEK_END) : -1;
+  uint32_t start = 0, end = sz > 0 ? (uint32_t)sz : 0;
+  std::string title, artist;
+  if (end) mp3Tags(fd, start, end, title, artist);
+
+  // first frame: a header that is followed by another one like it
+  Mp3Info first = {}, next = {};
+  uint32_t at = 0;
+  bool found = false;
+  for (uint32_t base = start; !found && base + 4 < end && base - start < 128 * 1024;) {
+    const size_t n = min((uint32_t)IO_BUF_SZ, end - base);
+    if (!readAt(fd, base, ioBuf, n)) break;
+    for (size_t i = 0; i + 4 <= n; i++) {
+      if (!mp3Header(ioBuf + i, first)) continue;
+      uint8_t h[4];
+      const uint32_t follow = base + i + first.bytes;
+      if (follow + 4 <= end && (!readAt(fd, follow, h, 4) || !mp3Header(h, next) ||
+                                next.rate != first.rate)) {
+        continue;
+      }
+      at = base + i;
+      found = true;
+      break;
+    }
+    if (n < IO_BUF_SZ) break;
+    base += n - 3;
+  }
+
+  Mp3Dec *dec = nullptr;
+  if (found) {
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > sizeof(Mp3Dec) + 96 * 1024)
+      dec = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!dec) dec = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_SPIRAM);
+  }
+  if (!dec) {
+    if (fd >= 0) ::close(fd);
+    message("Unsupported MP3", found ? "Out of memory" : "No Layer III audio");
+    return PLAY_BAD;
+  }
+  mp3Init(dec);
+
+  // Xing / Info / VBRI: exact length and a seek table, and no audio of its own
+  uint32_t audio = at, frames = 0, tagBytes = 0;
+  uint8_t toc[100];
+  bool hasToc = false;
+  if (first.bytes <= IO_BUF_SZ && at + first.bytes <= end && readAt(fd, at, ioBuf, first.bytes)) {
+    const int x = 4 + (first.crc ? 2 : 0) +
+                  (first.lsf ? (first.channels == 1 ? 9 : 17) : (first.channels == 1 ? 17 : 32));
+    if (x + 120 <= first.bytes && (!memcmp(ioBuf + x, "Xing", 4) || !memcmp(ioBuf + x, "Info", 4))) {
+      const uint32_t flags = be32(ioBuf + x + 4);
+      int q = x + 8;
+      if (flags & 1) { frames = be32(ioBuf + q); q += 4; }
+      if (flags & 2) { tagBytes = be32(ioBuf + q); q += 4; }
+      if (flags & 4) { memcpy(toc, ioBuf + q, 100); hasToc = true; }
+      audio = at + first.bytes;
+    } else if (first.bytes >= 54 && !memcmp(ioBuf + 36, "VBRI", 4)) {
+      frames = be32(ioBuf + 50);
+      audio = at + first.bytes;
+    }
+  }
+  if (!tagBytes || tagBytes > end - at) tagBytes = end - at;
+  uint32_t kbps = first.kbps;
+  if (!frames) {                       // no header: average the first frames
+    const size_t n = min((uint32_t)IO_BUF_SZ, end - audio);
+    uint32_t sum = 0, count = 0;
+    Mp3Info m;
+    if (readAt(fd, audio, ioBuf, n))
+      for (size_t i = 0; i + 4 <= n && mp3Header(ioBuf + i, m); i += m.bytes) { sum += m.kbps; count++; }
+    if (count) kbps = sum / count;
+    hasToc = false;
+  }
+  uint32_t durMs = frames ? (uint32_t)((uint64_t)frames * first.samples * 1000 / first.rate)
+                          : (uint32_t)((uint64_t)(end - audio) * 8 / kbps);
+  if (!durMs) durMs = 1;
+
+  const std::string shown = title.empty() ? std::string(name)
+                            : artist.empty() ? title : artist + " - " + title;
+  const char *src = sourceOf(path);
+  startRequests();
+  {
+    const Canvas c = screenCv();
+    cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
+    cvFill(c, 10, 48, 82, 16, C_DKGRN);
+    cvGlyphs(c, 18, 50, "NOW PLAYING", C_WHITE);
+    cvFill(c, 10, 68, 300, 1, C_GRAY);
+    const std::string full = title.empty() ? std::string(name) : title;
+    int y = 78;
+    for (size_t from = 0, to = 0; from < full.size() && y < 134; from = to, y += 20) {
+      to = utf8Next(full, from);
+      while (to < full.size() && textW(full.substr(from, utf8Next(full, to) - from), true) <= 300)
+        to = utf8Next(full, to);
+      cvUtf8(c, 10, y, full.substr(from, to - from), C_WHITE, true);
+    }
+    if (!artist.empty()) cvUtf8(c, 10, 142, fitText(artist, 300, true, 0), C_GRAY, true);
+    blit(0, SCR_H);
+  }
+
+  uint32_t offset = audio, from = 0;   // next byte to read, position of the last jump
+  size_t have = 0, used = 0, pcmLen = 0, pcmSent = 0;
+  int preroll = 0;
+  bool drained = false;
+  auto jump = [&](uint32_t ms) {
+    audioStop();
+    audioPrepare(first.rate, first.channels);
+    mp3Reset(dec);
+    if (ms >= durMs) ms = durMs - 1;
+    from = ms;
+    offset = audio;
+    if (ms && hasToc) {
+      const float pc = ms * 100.0f / durMs;
+      const int i = min(99, (int)pc);
+      const float a = toc[i], b = i < 99 ? toc[i + 1] : 256;
+      offset = at + (uint32_t)((a + (b - a) * (pc - i)) / 256.0f * tagBytes);
+    } else if (ms) {
+      offset = audio + (uint32_t)((uint64_t)(end - audio) * ms / durMs);
+    }
+    offset = max(audio, min(offset, end));
+    have = used = pcmLen = pcmSent = 0;
+    preroll = ms ? 2 : 0;              // frames that only refill the reservoir
+    drained = false;
+    audioRun = true;
+  };
+  const uint64_t key = resumeKey(path, fileSizeOf(path));
+  const ResumeEntry *saved = ringFind(key);
+  const uint32_t startMs = saved ? min(saved->elapsedSec * 1000, durMs - 1) : 0;
+  live = {L_AV, key, startMs, durMs, false};
+  jump(startMs);
+
+  uint32_t posMs = startMs, emptyAt = 0;
+  bool finished = false, fresh = true, overlay = true;
+  Hud lastHud = {};
+
+  while (!stopRequested && !skipDelta && !finished) {
+    posMs = from + (uint32_t)((uint64_t)audioConsumed * 1000 / first.rate);
+    live.a = posMs;
+    live.b = posMs > durMs ? posMs + 6000 : durMs;   // estimated length too short
+    uint16_t k = pollInput();
+    if (k & PAD_L3) { overlay = !overlay; k &= ~PAD_L3; }
+    playbackKeys(k);
+    if (usbLost(path)) stopRequested = true;
+    if (stopRequested || skipDelta) break;
+    if (seekDeltaMs) {
+      int64_t target = (int64_t)posMs + seekDeltaMs;
+      seekDeltaMs = 0;
+      if (target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
+      jump(target > 0 ? (uint32_t)target : 0);
+      emptyAt = 0;
+      continue;
+    }
+
+    Hud hud = makeHud(shown.c_str(), posMs, durMs, overlay, src);
+    if (fresh || !sameHud(hud, lastHud)) {
+      Shot s = {};
+      s.fb = -1;
+      s.hud = hud;
+      s.fresh = fresh;
+      fresh = false;
+      show(s);
+      lastHud = hud;
+    }
+
+    if (pcmSent < pcmLen) {
+      pcmSent += xStreamBufferSend(audioSB, (const uint8_t *)dec->pcm + pcmSent,
+                                   pcmLen - pcmSent, pdMS_TO_TICKS(10));
+      continue;
+    }
+    if (!drained) {
+      if (have - used < 4096 && offset < end) {      // refill the 32 KB window
+        memmove(ioBuf, ioBuf + used, have - used);
+        have -= used;
+        used = 0;
+        const size_t want = min((uint32_t)(IO_BUF_SZ - have), end - offset);
+        ssize_t r = -1;
+        if (lseek(fd, offset, SEEK_SET) >= 0) r = ::read(fd, ioBuf + have, want);
+        if (r <= 0) offset = end;
+        else { have += r; offset += r; }
+      }
+      Mp3Info m;
+      int skipped = 0;                 // resync over junk, a bit at a time
+      while (used + 4 <= have && skipped < 4096 &&
+             !(mp3Header(ioBuf + used, m) && m.rate == first.rate && m.channels == first.channels)) {
+        used++;
+        skipped++;
+      }
+      if (skipped >= 4096) continue;
+      if (used + 4 > have || used + m.bytes > have) {
+        if (offset >= end) drained = true;
+        continue;
+      }
+      mp3Decode(dec, ioBuf + used, m);
+      used += m.bytes;
+      if (preroll) preroll--;
+      else {
+        pcmLen = (size_t)m.samples * m.channels * 2;
+        pcmSent = 0;
+      }
+    } else {
+      if (!paused && xStreamBufferIsEmpty(audioSB) && audioStarved) {
+        if (!emptyAt) emptyAt = millis() | 1;
+        else if (millis() - emptyAt > 80) finished = true;
+      }
+      delay(5);
+    }
+  }
+  audioStop();
+  displayWaitIdle();
+  audioSilence();
+  ::close(fd);
+  heap_caps_free(dec);
   PlayResult result = requested(finished);
   live.a = posMs;
   live.done = result == PLAY_DONE;
@@ -3163,6 +3484,10 @@ static void htmlChar(TextDoc &d, uint8_t c) {
   HtmlStrip &h = d.html;
   if (h.space && !h.newlines && !h.glue) htmlOut(d, ' ');
   h.space = h.glue = false;
+  if (h.chapter) {                   // first text of a spine item
+    h.chapter = false;
+    if (!d.outLen || d.mem[d.outLen - 1] != HTML_HEADING) htmlOut(d, HTML_CHAPTER);
+  }
   htmlOut(d, c);
   h.newlines = 0;
 }
@@ -3215,6 +3540,42 @@ static void htmlEntity(TextDoc &d, bool semi) {
   if (semi) htmlChar(d, ';');
 }
 
+// EPUB: "[Image: file]" on a line of its own, percent escapes decoded.
+static void htmlImage(TextDoc &d) {
+  HtmlStrip &h = d.html;
+  h.src[h.srcLen] = 0;
+  htmlBreak(d, 1);
+  for (const char *p = "[Image: "; *p; p++) htmlChar(d, *p);
+  for (int i = 0; i < h.srcLen; i++) {
+    uint8_t c = h.src[i];
+    if (c == '%' && isxdigit((uint8_t)h.src[i + 1]) && isxdigit((uint8_t)h.src[i + 2])) {
+      const char hex[3] = {h.src[i + 1], h.src[i + 2], 0};
+      c = strtoul(hex, nullptr, 16);
+      i += 2;
+    }
+    if (c >= 32) htmlChar(d, c);
+  }
+  htmlChar(d, ']');
+  htmlBreak(d, 1);
+}
+
+// Keeps the file name of <img src="..."> while the tag's attributes pass by.
+static void htmlImageAttr(HtmlStrip &h, uint8_t c) {
+  if (h.capture) {
+    const bool data = h.srcLen >= 5 && !memcmp(h.src, "data:", 5);
+    if (c == h.quote) h.capture = false;
+    else if (c == '/' && !data) h.srcLen = 0;
+    else if (!data && h.srcLen < sizeof(h.src) - 1) h.src[h.srcLen++] = c;
+  } else if (!h.quote) {
+    if ((c == '"' || c == '\'') && (uint8_t)h.tail[0] <= ' ' && !memcmp(h.tail + 1, "src=", 4)) {
+      h.capture = true;
+      h.srcLen = 0;
+    }
+    memmove(h.tail, h.tail + 1, 4);
+    h.tail[4] = tolower(c);
+  }
+}
+
 static void htmlTag(TextDoc &d) {
   HtmlStrip &h = d.html;
   h.name[h.nameLen] = 0;
@@ -3223,10 +3584,13 @@ static void htmlTag(TextDoc &d) {
   auto is = [t](const char *x) { return !strcmp(t, x); };
   h.state = H_TEXT;
   if (!close && h.last != '/') {
-    const char *raw = is("script") ? "script" : is("style") ? "style" : is("title") ? "title" : nullptr;
+    const char *raw = is("script") ? "script" : is("style") ? "style" : is("title") ? "title"
+                    : h.epub && is("svg") ? "svg" : nullptr;
     if (raw) { h.raw = raw; h.match = 0; h.state = H_RAW; return; }
   }
-  if (is("br")) {
+  if (h.epub && !close && is("img")) {
+    htmlImage(d);
+  } else if (is("br")) {
     if (h.newlines < 2) { htmlOut(d, '\n'); h.newlines++; }
     h.space = false;
   } else if (is("p")) {
@@ -3265,6 +3629,9 @@ static void htmlByte(TextDoc &d, uint8_t c) {
         h.nameLen = 1;
         h.last = 0;
         h.quote = 0;
+        h.capture = false;
+        h.srcLen = 0;
+        memset(h.tail, ' ', sizeof(h.tail));
         h.state = H_NAME;
       } else {                       // a literal '<'
         h.state = H_TEXT;
@@ -3278,6 +3645,7 @@ static void htmlByte(TextDoc &d, uint8_t c) {
       else { h.state = H_ATTR; h.last = c; }
       break;
     case H_ATTR:
+      if (h.epub && h.nameLen == 3 && !memcmp(h.name, "img", 3)) htmlImageAttr(h, c);
       if (h.quote) { if (c == h.quote) h.quote = 0; }
       else if (c == '>') htmlTag(d);
       else {
@@ -3320,8 +3688,242 @@ static void htmlByte(TextDoc &d, uint8_t c) {
   }
 }
 
+// --------------------------------------------------------------------- epub
+// Every entry of the ZIP central directory. The archive is only ever read.
+static bool zipDir(ByteSrc &zip, std::vector<ZipPage> &files) {
+  const uint32_t tail = min(zip.len, (uint32_t)(65535 + 22));
+  if (tail < 22) return false;
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(tail, MALLOC_CAP_SPIRAM);
+  if (!buf) return false;
+  uint32_t dirAt = 0, dirLen = 0, count = 0;
+  zip.pos = zip.len - tail;
+  if (srcRead(zip, buf, tail))
+    for (int32_t i = tail - 22; i >= 0; i--) {
+      if (rd32(buf + i) != 0x06054B50) continue;
+      count = rd16(buf + i + 10);
+      dirLen = rd32(buf + i + 12);
+      dirAt = rd32(buf + i + 16);
+      break;
+    }
+  heap_caps_free(buf);
+  if (!dirLen || dirLen > CBZ_DIR_MAX || dirAt > zip.len || dirLen > zip.len - dirAt) return false;
+  uint8_t *dir = (uint8_t *)heap_caps_malloc(dirLen, MALLOC_CAP_SPIRAM);
+  if (!dir) return false;
+  zip.pos = dirAt;
+  const bool ok = srcRead(zip, dir, dirLen);
+  for (uint32_t at = 0, i = 0; ok && i < count && at + 46 <= dirLen; i++) {
+    const uint8_t *h = dir + at;
+    const uint32_t nameLen = rd16(h + 28);
+    if (rd32(h) != 0x02014B50 || at + 46 + nameLen > dirLen) break;
+    ZipPage p;
+    p.name.assign((const char *)h + 46, nameLen);
+    p.flags = rd16(h + 8);
+    p.method = rd16(h + 10);
+    p.csize = rd32(h + 20);
+    p.usize = rd32(h + 24);
+    p.lho = rd32(h + 42);
+    at += 46 + nameLen + rd16(h + 30) + rd16(h + 32);
+    files.push_back(p);
+    if (files.size() >= EPUB_FILES_MAX) break;
+  }
+  heap_caps_free(dir);
+  return !files.empty();
+}
+
+// One entry inflated into PSRAM with a 0 after it, or null. The caller frees it.
+// No buttons are polled here, so background indexing never swallows a press.
+static uint8_t *zipEntry(int fd, uint32_t fileLen, const ZipPage &p) {
+  ByteSrc zip = {fd, nullptr, 0, fileLen, p.lho};
+  uint8_t h[30];
+  if ((p.flags & 1) || p.usize > EPUB_ITEM_MAX || p.csize > EPUB_ITEM_MAX ||
+      !srcRead(zip, h, sizeof(h)) || rd32(h) != 0x04034B50) return nullptr;
+  zip.pos = p.lho + 30 + rd16(h + 26) + rd16(h + 28);
+  uint8_t *out = (uint8_t *)heap_caps_malloc(p.usize + 1, MALLOC_CAP_SPIRAM);
+  if (!out) return nullptr;
+  bool ok = false;
+  if (p.method == 0) {
+    ok = p.csize == p.usize && srcRead(zip, out, p.usize);
+  }
+#if HAS_TINFL
+  else if (p.method == 8 && p.csize) {
+    uint8_t *packed = (uint8_t *)heap_caps_malloc(p.csize, MALLOC_CAP_SPIRAM);
+    tinfl_decompressor *t =
+        (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM);
+    if (packed && t && srcRead(zip, packed, p.csize)) {
+      tinfl_init(t);
+      size_t in = p.csize, got = p.usize;
+      ok = tinfl_decompress(t, packed, &in, out, out, &got,
+                            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == TINFL_STATUS_DONE &&
+           got == p.usize;
+    }
+    heap_caps_free(t);
+    heap_caps_free(packed);
+  }
+#endif
+  if (!ok) { heap_caps_free(out); return nullptr; }
+  out[p.usize] = 0;
+  return out;
+}
+
+// Next element in an XML text: its name without a namespace prefix, and where
+// its attributes lie. Comments and declarations are skipped.
+static bool xmlNext(const char *&p, std::string &name, const char *&a, const char *&e) {
+  while ((p = strchr(p, '<'))) {
+    p++;
+    if (!strncmp(p, "!--", 3)) {
+      if (!(p = strstr(p + 3, "-->"))) return false;
+      continue;
+    }
+    if (*p == '/' || *p == '!' || *p == '?') continue;
+    const char *q = p;
+    while (*q && *q != '>' && *q != '/' && (uint8_t)*q > ' ') {
+      if (*q == ':') p = q + 1;
+      q++;
+    }
+    name.assign(p, q - p);
+    a = q;
+    for (char quote = 0; *q && (quote || *q != '>'); q++) {
+      if (quote) { if (*q == quote) quote = 0; }
+      else if (*q == '"' || *q == '\'') quote = *q;
+    }
+    e = q;
+    p = q;
+    return true;
+  }
+  return false;
+}
+
+static std::string xmlAttr(const char *a, const char *e, const char *key) {
+  while (a < e) {
+    while (a < e && ((uint8_t)*a <= ' ' || *a == '/')) a++;
+    const char *n = a;
+    while (a < e && *a != '=' && (uint8_t)*a > ' ') a++;
+    const size_t len = a - n;
+    while (a < e && *a != '"' && *a != '\'') a++;
+    if (a >= e) break;
+    const char quote = *a++, *v = a;
+    while (a < e && *a != quote) a++;
+    if (len == strlen(key) && !memcmp(n, key, len)) {
+      std::string out(v, a - v);
+      for (size_t i = 0; (i = out.find("&amp;", i)) != std::string::npos; i++) out.erase(i + 1, 4);
+      return out;
+    }
+    a++;
+  }
+  return "";
+}
+
+// An href relative to `base` ("OEBPS/") as the name of a ZIP entry.
+static std::string epubPath(const std::string &base, const std::string &href) {
+  std::string all = base, out;
+  for (size_t i = 0; i < href.size() && href[i] != '#'; i++) {
+    if (href[i] == '%' && i + 2 < href.size() && isxdigit((uint8_t)href[i + 1]) &&
+        isxdigit((uint8_t)href[i + 2])) {
+      const char hex[3] = {href[i + 1], href[i + 2], 0};
+      all += (char)strtoul(hex, nullptr, 16);
+      i += 2;
+    } else {
+      all += href[i];
+    }
+  }
+  for (size_t from = 0; from <= all.size();) {
+    size_t to = all.find('/', from);
+    if (to == std::string::npos) to = all.size();
+    const std::string part = all.substr(from, to - from);
+    if (part == "..") {
+      const size_t slash = out.rfind('/');
+      out.resize(slash == std::string::npos ? 0 : slash);
+    } else if (!part.empty() && part != ".") {
+      if (!out.empty()) out += '/';
+      out += part;
+    }
+    from = to + 1;
+  }
+  return out;
+}
+
+static int zipFind(const std::vector<ZipPage> &files, const std::string &name) {
+  for (size_t i = 0; i < files.size(); i++)
+    if (files[i].name == name) return i;
+  return -1;
+}
+
+// Fills the spine (reading order). `total` = bytes of all chapters.
+static bool epubOpen(int fd, uint32_t len, EpubBook &b, uint32_t &total, const char **err) {
+  ByteSrc zip = {fd, nullptr, 0, len, 0};
+  *err = "Not an EPUB (bad ZIP)";
+  if (!zipDir(zip, b.files)) return false;
+  std::string opf, name;
+  const char *a, *e;
+  int at = zipFind(b.files, "META-INF/container.xml");
+  uint8_t *xml = at >= 0 ? zipEntry(fd, len, b.files[at]) : nullptr;
+  if (xml) {
+    for (const char *p = (const char *)xml; opf.empty() && xmlNext(p, name, a, e);)
+      if (name == "rootfile") opf = xmlAttr(a, e, "full-path");
+    heap_caps_free(xml);
+  }
+  at = opf.empty() ? -1 : zipFind(b.files, epubPath("", opf));
+  xml = at >= 0 ? zipEntry(fd, len, b.files[at]) : nullptr;
+  if (xml) {
+    const std::string base = opf.substr(0, opf.rfind('/') + 1);   // npos + 1 == 0
+    std::vector<std::pair<std::string, int>> items;               // id, entry
+    std::vector<std::string> order;
+    for (const char *p = (const char *)xml; xmlNext(p, name, a, e);) {
+      if (name == "item" && xmlAttr(a, e, "media-type").find("html") != std::string::npos) {
+        const int i = zipFind(b.files, epubPath(base, xmlAttr(a, e, "href")));
+        if (i >= 0) items.push_back({xmlAttr(a, e, "id"), i});
+      } else if (name == "itemref") {
+        order.push_back(xmlAttr(a, e, "idref"));
+      }
+    }
+    heap_caps_free(xml);
+    for (const std::string &id : order)
+      for (const auto &it : items)
+        if (it.first == id) { b.spine.push_back(it.second); break; }
+  }
+  if (b.spine.empty()) {             // no usable package: chapters by name
+    for (size_t i = 0; i < b.files.size(); i++) {
+      const char *n = b.files[i].name.c_str();
+      if (hasExt(n, ".xhtml") || hasExt(n, ".html") || hasExt(n, ".htm")) b.spine.push_back(i);
+    }
+    std::sort(b.spine.begin(), b.spine.end(), [&b](int x, int y) {
+      return naturalLess(b.files[x].name, b.files[y].name);
+    });
+  }
+  *err = "No chapters found";
+  if (b.spine.empty()) return false;
+  uint64_t sum = 0;
+  for (int i : b.spine) sum += b.files[i].usize;
+  total = min(sum, (uint64_t)HTML_MAX);
+  return true;
+}
+
+// Strips the next spine item into d.mem.
+static void epubStep(TextDoc &d) {
+  if (d.srcPos < d.srcLen) {
+    const ZipPage &p = d.book->files[d.book->spine[d.srcPos]];
+    uint8_t *text = zipEntry(d.fd, d.bytes, p);
+    HtmlStrip &h = d.html;
+    h.state = H_TEXT;                // nothing carries over from the last item
+    h.pre = h.glue = h.space = h.capture = false;
+    h.epub = h.chapter = true;
+    htmlBreak(d, 2);
+    if (text) {
+      uint32_t i = p.usize >= 3 && !memcmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0;
+      for (; i < p.usize && !d.cut; i++) htmlByte(d, text[i]);
+      if (h.state == H_ENTITY) htmlEntity(d, false);
+      heap_caps_free(text);
+    } else {
+      for (const char *m = "[Chapter could not be read]"; *m; m++) htmlChar(d, *m);
+    }
+    d.srcPos++;
+  }
+  if (d.srcPos >= d.srcLen || d.cut) d.srcDone = true;
+}
+
 // Strips one more block of the source file into d.mem.
 static void htmlStep(TextDoc &d) {
+  if (d.book) { epubStep(d); return; }
   const size_t want = min((uint32_t)IO_BUF_SZ, d.srcLen - d.srcPos);
   ssize_t r = 0;
   if (want) {
@@ -3438,7 +4040,7 @@ static int txtExpand(TextDoc &d, uint32_t i) {
   if (!p) { d.bad = true; return 0; }
   int o = 0;
   bool arabic = false;
-  for (uint32_t k = d.mem && len && p[0] == HTML_HEADING ? 1 : 0; k < len && o < TXT_XL - 5;) {
+  for (uint32_t k = d.mem && len && (p[0] == HTML_HEADING || p[0] == HTML_CHAPTER) ? 1 : 0; k < len && o < TXT_XL - 5;) {
     const uint8_t c = p[k++];
     if (c == '\t') {
       do txtXl[o++] = ' '; while (o & 3);
@@ -3547,7 +4149,7 @@ static bool txtHeading(TextDoc &d, uint32_t i, bool md, uint32_t &at) {
   const uint8_t *p = txtBytes(d, d.off[i], len);
   if (!p || !len) return false;
   at = i;
-  if ((d.mem && p[0] == HTML_HEADING) || (md && p[0] == '#')) return true;
+  if ((d.mem && (p[0] == HTML_HEADING || p[0] == HTML_CHAPTER)) || (md && p[0] == '#')) return true;
   if (len < 3 || memcmp(p, "===", 3)) return false;
   for (uint32_t k = 3; k < len; k++)
     if (p[k] != '=' && p[k] != '\r' && p[k] != '\n') return true;     // === Title ===
@@ -3699,6 +4301,57 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
   return longest;
 }
 
+// The pictures inside an .epub, in the comic viewer. Starts at the placeholder
+// on or just below the current line, else the last one above it.
+static void epubImages(const std::string &path, const char *name, TextDoc &d, uint32_t line) {
+  ByteSrc zip = {d.fd, nullptr, 0, d.bytes, 0};
+  std::vector<ZipPage> pages;
+  const char *err = "";
+  if (!cbzList(zip, pages, &err)) {
+    message("No pictures", err);
+    waitMs(1500);
+    return;
+  }
+  int page = 0;
+  const uint32_t from = line < d.n ? d.off[line] : 0;
+  const char *mem = (const char *)d.mem, *hit = nullptr;
+  for (uint32_t i = 0; i + 8 < d.outLen; i++) {
+    if (memcmp(mem + i, "[Image: ", 8)) continue;
+    if (i < from) hit = mem + i + 8;
+    else {
+      if (i < from + 900 || !hit) hit = mem + i + 8;
+      break;
+    }
+  }
+  if (hit) {
+    const char *stop = (const char *)memchr(hit, ']', mem + d.outLen - hit);
+    const std::string want(hit, stop ? stop - hit : 0);
+    for (size_t i = 0; i < pages.size(); i++)
+      if (pages[i].name.substr(pages[i].name.rfind('/') + 1) == want) { page = i; break; }
+  }
+  const int n = pages.size();
+  imgInfo = false;
+  while (!usbLost(path)) {
+    char wait[32];
+    snprintf(wait, sizeof(wait), "%d / %d", page + 1, n);
+    message("Loading image", wait);
+    PlayResult r;
+    if (cbzLoad(zip, pages[page], &err)) {
+      r = imgShow(path, name, page, n);
+    } else {
+      if (!err) break;                                  // cancelled
+      picError(std::string("Image ") + wait, err);
+      uint16_t k = 0;
+      while (!(k & (PAD_CIRCLE | PAD_SQUARE | PAD_R1 | PAD_L1)) && !usbLost(path)) k = waitMs(100);
+      r = (k & PAD_R1) && page + 1 < n ? PLAY_NEXT : (k & PAD_L1) && page > 0 ? PLAY_PREV
+        : (k & (PAD_R1 | PAD_L1)) ? PLAY_CONTINUE : PLAY_STOP;
+    }
+    if (r == PLAY_STOP) break;
+    if (r == PLAY_NEXT) page++;
+    if (r == PLAY_PREV) page--;
+  }
+}
+
 static void viewText(const std::string &path, const char *name) {
   message("Opening...");
   const bool html = hasExt(name, ".htm") || hasExt(name, ".html") || hasExt(name, ".xhtml");
@@ -3716,15 +4369,23 @@ static void viewText(const std::string &path, const char *name) {
     if (got == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) start = 3;
     if (got >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
       err = "UTF-16 not supported";
-    if (html && !err) {              // stripping never makes the text longer
-      d.memCap = min((uint32_t)sz + 16, (uint32_t)HTML_MAX);
+    uint32_t unpacked = 0;
+    if (hasExt(name, ".epub")) {
+      d.book = new EpubBook;
+      if (epubOpen(d.fd, sz, *d.book, unpacked, &err)) err = nullptr;
+    }
+    if ((html || d.book) && !err) {  // stripping never makes the text longer
+      d.memCap = d.book ? min(unpacked + (uint32_t)d.book->spine.size() * 40 + 1024, (uint32_t)HTML_MAX)
+                        : min((uint32_t)sz + 16, (uint32_t)HTML_MAX);
       if (!(d.mem = (uint8_t *)heap_caps_malloc(d.memCap, MALLOC_CAP_SPIRAM))) err = "Out of PSRAM";
     }
-    d.cap = min((d.mem ? d.memCap : (uint32_t)sz) + 1, (uint32_t)TXT_MAX_LINES);
+    d.cap = min(d.book ? d.memCap / 8 + 1024 : (d.mem ? d.memCap : (uint32_t)sz) + 1,
+                (uint32_t)TXT_MAX_LINES);
     if (!err && !(d.off = (uint32_t *)heap_caps_malloc((size_t)d.cap * 4, MALLOC_CAP_SPIRAM)))
       err = "Out of PSRAM";
   }
   if (err) {
+    delete d.book;
     heap_caps_free(d.mem);
     if (d.fd >= 0) ::close(d.fd);
     message("Cannot read file", err);
@@ -3732,8 +4393,8 @@ static void viewText(const std::string &path, const char *name) {
     return;
   }
   if (d.mem) {
-    d.srcPos = start;
-    d.srcLen = sz;
+    d.srcPos = d.book ? 0 : start;
+    d.srcLen = d.book ? d.book->spine.size() : sz;
     d.size = 0;
     d.brk = true;                    // the first output byte starts line 0
     d.html.newlines = 2;             // no blank lines at the top
@@ -3763,6 +4424,13 @@ static void viewText(const std::string &path, const char *name) {
   while (open) {
     const uint16_t k = pollInput();
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
+    // .epub: Select (or the I key) shows the pictures inside the book
+    if (d.book && ((k & PAD_SELECT) ||
+                   (kbKey == K2_CHAR && (!strcmp(kbText, "i") || !strcmp(kbText, "I"))))) {
+      kbKey = 0;
+      epubImages(path, name, d, pos.line);
+      dirty = true;
+    }
     const TextPos before = pos;
     const int vd = heldVertical(40);
     // the further the stick is pushed, the faster it scrolls
@@ -3832,6 +4500,7 @@ static void viewText(const std::string &path, const char *name) {
   }
 
   saveLive();
+  delete d.book;
   heap_caps_free(d.off);
   heap_caps_free(d.mem);
   ::close(d.fd);
@@ -3851,6 +4520,9 @@ static uint32_t cwdGen = 0;          // mount the listing belongs to
 static std::vector<std::string> marks;   // full paths, all on one drive
 static Clip clip;
 static Space space[2];
+static SpaceMem lastSpace[2];        // shown on ROOT until measured again
+static uint32_t autoGen[2];          // mount already measured automatically
+static bool autoTried[2];
 static bool showAllFiles = false;    // also list types that cannot be opened
 static uint32_t noteUntil = 0;       // a brief footer note expires then
 static uint32_t prefsSaved = 0;
@@ -3913,13 +4585,29 @@ static void sizeText(char *out, size_t cap, uint64_t b) {
   else snprintf(out, cap, "%.1fGB", b / 1073741824.0);
 }
 
-// Measures if there is no current number. This can be slow on a big drive, so
-// only Properties / Info, Paste and Delete call it.
+static void spaceLoad() {
+  size_t len = sizeof(lastSpace);
+  if (!ringStored || nvs_get_blob(ringNvs, "space", lastSpace, &len) != ESP_OK ||
+      len != sizeof(lastSpace))
+    memset(lastSpace, 0, sizeof(lastSpace));
+}
+
+static void spaceKeep(Drive d, const Space &s) {
+  const SpaceMem now = {s.valid ? s.total : 0, s.valid ? s.freeBytes : 0};
+  if (!memcmp(&now, &lastSpace[d], sizeof(now))) return;
+  lastSpace[d] = now;
+  if (ringStored && nvs_set_blob(ringNvs, "space", lastSpace, sizeof(lastSpace)) == ESP_OK)
+    nvs_commit(ringNvs);
+}
+
+// Measures if there is no current number. This can be slow on a big drive: it
+// runs once per mount, and for Properties / Info, Paste and Delete.
 static const Space &spaceOf(Drive d) {
   Space &s = space[d];
   if (!s.valid || s.gen != storageGeneration(d)) {
     s.gen = storageGeneration(d);
     s.valid = storageSpace(d, s.total, s.freeBytes);
+    spaceKeep(d, s);
   }
   return s;
 }
@@ -4139,8 +4827,10 @@ static void composeDrive(int i) {
   uint16_t color = i == 0 ? T_OK : T_ACC;
   int fill = 0;
   if (up) {
-    const Space *s = cachedSpace((Drive)i);
-    if (s && s->total) {
+    const Space *now = cachedSpace((Drive)i);
+    const SpaceMem m = now ? SpaceMem{now->total, now->freeBytes} : lastSpace[i];
+    const SpaceMem *s = &m;
+    if (s->total) {
       char a[16], b[16];
       spaceText(a, sizeof(a), s->freeBytes);
       spaceText(b, sizeof(b), s->total);
@@ -4153,7 +4843,7 @@ static void composeDrive(int i) {
       if (used && !fill) fill = 1;
       snprintf(pctText, sizeof(pctText), "%u%% used", pct);
     } else {
-      snprintf(line, sizeof(line), "Mounted. Free space: START > Properties");
+      snprintf(line, sizeof(line), "Mounted. Free space unknown");
     }
   }
   cvGlyphs(c, 310 - (int)strlen(pctText) * 6, y + 7, pctText, color);
@@ -4362,6 +5052,7 @@ static void playFrom(int row) {
 
     PlayResult r = kind == K_IMG ? viewImage(path, name.c_str())
                  : hasExt(name.c_str(), ".wav") ? playWav(path, name.c_str())
+                 : hasExt(name.c_str(), ".mp3") ? playMp3(path, name.c_str())
                                                 : playAvi(path, name.c_str());
     if (r == PLAY_BAD) {
       uint16_t k = 0;
@@ -5247,6 +5938,25 @@ static void actionMenu() {
   showPendingNote();
 }
 
+// Once per mount. The screen is drawn first (with the remembered numbers), so
+// only the wait itself is visible.
+static void autoSpace() {
+  for (int i = 0; i < 2; i++) {
+    const Drive d = (Drive)i;
+    if (!storageMounted(d)) { autoTried[i] = false; continue; }
+    if (autoTried[i] && autoGen[i] == storageGeneration(d)) continue;
+    autoTried[i] = true;
+    autoGen[i] = storageGeneration(d);
+    const char *keep = footNote;
+    footNote = "Reading free space...";
+    drawFooter();
+    spaceOf(d);
+    footNote = keep;
+    if (cwd.empty()) { composeBrowser(); blit(0, SCR_H); }
+    else drawFooter();
+  }
+}
+
 // -------------------------------------------------------------------- main
 // Copy / delete walk folders recursively, so the default 8 KB is too tight.
 // Keep this down here: the macro expands to a function, and Arduino puts its
@@ -5298,6 +6008,7 @@ void setup() {
   storageBegin(3000);
   ringLoad();
   loadPrefs();
+  spaceLoad();
   loadRoot();                          // always, however many drives are mounted
   if (!ringStored) {
     footNote = "Resume not saved: nvs_apps failed";
@@ -5312,6 +6023,7 @@ void loop() {
              (cwd.rfind("/sd", 0) == 0 && !storageMounted(DRIVE_SD))) loadRoot();
     drawBrowser();
   }
+  if (!dragging) autoSpace();
 
   if (noteUntil && (int32_t)(millis() - noteUntil) >= 0) {
     noteUntil = 0;
