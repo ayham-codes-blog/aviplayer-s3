@@ -44,4 +44,7 @@ FsResult fsMeasure(const std::string &path, FsStats &s, bool (*keepGoing)());
 FsResult fsPaste(const std::string &src, const std::string &dstDir, bool move,
                  FsClash clash, FsJob &job);
 FsResult fsDelete(const std::string &path, FsJob &job);
-FsResult fsNewFolder(const std::string &dir, std::string &made);
+// renames in place; also handles a change of letter case only
+FsResult fsRename(const std::string &path, const std::string &name, FsJob &job);
+std::string fsNextFolderName(const std::string &dir);   // "Folder_NN" not in use
+FsResult fsNewFolder(const std::string &dir, const std::string &name);

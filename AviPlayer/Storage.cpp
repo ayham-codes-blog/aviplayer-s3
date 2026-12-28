@@ -444,17 +444,45 @@ static FsResult removeTree(const std::string &path, FsJob &job, int depth) {
 
 FsResult fsDelete(const std::string &path, FsJob &job) { return removeTree(path, job, 0); }
 
-FsResult fsNewFolder(const std::string &dir, std::string &made) {
+std::string fsNextFolderName(const std::string &dir) {
   struct stat st;
   for (unsigned i = 1; i < 1000; i++) {
     char leaf[16];
     snprintf(leaf, sizeof(leaf), "Folder_%02u", i);
-    const std::string p = dir + "/" + leaf;
-    if (p.size() > FS_PATH_LEN) return FS_LIMIT;
-    if (!stat(p.c_str(), &st)) continue;
-    if (mkdir(p.c_str(), 0777)) return failure(p);
-    made = leaf;
-    return FS_OK;
+    if (stat((dir + "/" + leaf).c_str(), &st)) return leaf;
   }
-  return FS_LIMIT;
+  return "";
+}
+
+FsResult fsNewFolder(const std::string &dir, const std::string &name) {
+  struct stat st;
+  const std::string p = dir + "/" + name;
+  if (p.size() > FS_PATH_LEN) return FS_LIMIT;
+  if (!stat(p.c_str(), &st)) return FS_EXISTS;
+  if (mkdir(p.c_str(), 0777)) return failure(p);
+  return FS_OK;
+}
+
+FsResult fsRename(const std::string &path, const std::string &name, FsJob &job) {
+  const size_t slash = path.rfind('/');
+  const std::string dir = path.substr(0, slash), to = dir + "/" + name;
+  if (to == path) return FS_OK;
+  if (to.size() > FS_PATH_LEN) return FS_LIMIT;
+  struct stat st;
+  // FAT sees "clip" and "Clip" as one name, so that goes through a temporary one
+  if (!strcasecmp(path.c_str() + slash + 1, name.c_str())) {
+    const std::string tmp = spareName(dir, "ren");
+    if (tmp.empty()) return FS_LIMIT;
+    if (rename(path.c_str(), tmp.c_str())) return failure(path);
+    if (rename(tmp.c_str(), to.c_str())) {
+      const FsResult r = failure(to);
+      rename(tmp.c_str(), path.c_str());
+      return r;
+    }
+  } else {
+    if (!stat(to.c_str(), &st)) return FS_EXISTS;
+    if (rename(path.c_str(), to.c_str())) return failure(path);
+  }
+  reportMoved(path, to, job, 0);     // saved positions follow every file
+  return FS_OK;
 }

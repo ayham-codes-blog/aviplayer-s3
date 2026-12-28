@@ -51,6 +51,7 @@
 #include "Storage.h"
 #include "Font6x12.h"
 #include "FontArabic.h"
+#include "Ps2Kbd.h"
 
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
@@ -75,7 +76,7 @@
 #define RESUME_MAGIC  0x31525641UL   // "AVR1"
 #define ROWS          11
 #define ROW_H         18
-#define LIST_Y        28
+#define LIST_Y        24
 #define MAX_ENTRIES   500
 #define VOL_MAX       200
 #define VOL_DEFAULT   120
@@ -168,6 +169,7 @@ struct HtmlStrip {
 struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
 struct Canvas { uint16_t *px; int x, y, w, h; };
+struct Cell { uint16_t ch; bool ar; };               // one laid-out character
 struct JpegSrc { ByteSrc *src; size_t have, pos; uint32_t polled; bool cancel; };
 struct Entry { std::string name; uint8_t type; uint32_t mtime; uint32_t size; bool sized; };
 struct Repeat { int last; uint32_t next; };          // auto-repeat for held keys
@@ -396,6 +398,47 @@ static uint16_t padHeld = 0;         // raw buttons held at the last poll
 
 static void savePrefs();
 
+static bool typing = false;          // a name prompt reads the keyboard itself
+static uint8_t kbKey = 0;            // keyboard key with no pad equivalent
+static char kbText[8];
+
+// One keyboard press per poll, turned into pad buttons. Arrows also count as
+// held so scrolling and panning work.
+static void kbPoll(uint16_t &held, uint16_t &tap) {
+  held = tap = 0;
+  kbKey = 0;
+  if (!ps2Present()) return;
+  Ps2Event e;
+  if (ps2Next(e)) {
+    const uint8_t k = e.key;
+    if (k == K2_UP) tap = PAD_UP;
+    else if (k == K2_DOWN) tap = PAD_DOWN;
+    else if (k == K2_LEFT) tap = PAD_LEFT;
+    else if (k == K2_RIGHT) tap = PAD_RIGHT;
+    else if (!e.repeat) {
+      if (k == K2_ENTER) tap = PAD_CROSS;
+      else if (k == K2_ESC || k == K2_BKSP) tap = PAD_CIRCLE;
+      else if (k == K2_PGUP) tap = PAD_L1;
+      else if (k == K2_PGDN) tap = PAD_R1;
+      else if (k == K2_F3) tap = PAD_TRIANGLE;
+      else if (k == K2_TAB) startTapped = true;
+      else if (k == K2_CHAR || k == K2_DEL || k == K2_F2 || k == K2_HOME || k == K2_END) {
+        kbKey = k;
+        memcpy(kbText, e.text, sizeof(kbText));
+        if (k == K2_CHAR) {
+          if (!strcmp(e.text, " ")) tap = PAD_CROSS;           // pause / zoom
+          else if (!strcmp(e.text, "+") || !strcmp(e.text, "=")) tap = PAD_R2;
+          else if (!strcmp(e.text, "-")) tap = PAD_L2;
+        }
+      }
+    }
+  }
+  if (ps2Held(0x175)) held |= PAD_UP;
+  if (ps2Held(0x172)) held |= PAD_DOWN;
+  if (ps2Held(0x16B)) held |= PAD_LEFT;
+  if (ps2Held(0x174)) held |= PAD_RIGHT;
+}
+
 static void backToMenu() {
   if (writing) { menuWanted = true; return; }        // finish safely first
   const esp_partition_t *p = esp_partition_find_first(
@@ -427,8 +470,21 @@ static uint16_t pollInput() {
     downAt = 0;
   }
 
-  uint16_t held = padRead();
-  padHeld = held;
+  static uint16_t kbDpad = 0;        // bits the keyboard added to padDpad
+  padDpad &= ~kbDpad;
+  // A one-read glitch (the Analog button, say) never becomes a press.
+  static uint16_t lastRaw = 0, steady = 0;
+  static uint32_t rawAt = 0;
+  const uint16_t raw = padRead();
+  if (raw == lastRaw || millis() - rawAt > 30) steady = raw;
+  lastRaw = raw;
+  rawAt = millis();
+  uint16_t kbHeld = 0, kbTap = 0;
+  if (!typing) kbPoll(kbHeld, kbTap);
+  kbDpad = (kbHeld | kbTap) & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT) & ~padDpad;
+  padDpad |= kbDpad;
+  padHeld = steady;
+  uint16_t held = steady | kbHeld | kbTap;
   const uint16_t combo = PAD_START | PAD_SELECT | PAD_L1 | PAD_R1;
   if ((held & combo) == combo) backToMenu();
   uint16_t pressed = held & ~prev;
@@ -626,6 +682,176 @@ static void cvGlyphs(const Canvas &c, int x, int y, const char *s, uint16_t colo
 static void cvText(const Canvas &c, int x, int y, const char *s) {
   cvGlyphs(c, x + 1, y + 1, s, C_BLACK);             // drop shadow
   cvGlyphs(c, x, y, s, C_WHITE);
+}
+
+// ------------------------------------------------------- UTF-8 text on a canvas
+static uint32_t utf8Get(const std::string &s, size_t &i) {
+  const uint8_t c = s[i++];
+  if (c < 0x80) return c;
+  int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+  uint32_t cp = c & (0x3F >> n);
+  while (n-- > 0 && i < s.size() && ((uint8_t)s[i] & 0xC0) == 0x80)
+    cp = (cp << 6) | (s[i++] & 0x3F);
+  return cp;
+}
+
+static size_t utf8Prev(const std::string &s, size_t i) {
+  if (i) do i--; while (i && ((uint8_t)s[i] & 0xC0) == 0x80);
+  return i;
+}
+
+static size_t utf8Next(const std::string &s, size_t i) {
+  if (i < s.size()) utf8Get(s, i);
+  return i;
+}
+
+// 0 = neutral, 1 = left to right, 2 = Arabic
+static uint8_t textDir(uint32_t c) {
+  if (c >= 0x0600 && c <= 0x06FF) {
+    if ((c >= 0x0660 && c <= 0x0669) || (c >= 0x06F0 && c <= 0x06F9)) return 1;
+    return c == 0x060C || c == 0x061B || c == 0x061F ? 0 : 2;
+  }
+  return c >= 0x80 || isalnum((int)c) ? 1 : 0;
+}
+
+static bool textRtl(const std::string &s) {
+  for (size_t i = 0; i < s.size();) {
+    const uint8_t d = textDir(utf8Get(s, i));
+    if (d) return d == 2;
+  }
+  return false;
+}
+
+// UTF-8 to screen cells, left to right as seen: Arabic is shaped and reversed,
+// other runs keep their order. Returns the cell position of a cursor that sits
+// before byte `cursor`.
+static int layoutText(const std::string &s, size_t cursor, std::vector<Cell> &out) {
+  std::vector<uint16_t> cp;
+  std::vector<uint8_t> dir;
+  size_t cur = 0;
+  for (size_t i = 0; i < s.size();) {
+    const size_t at = i;
+    uint32_t c = utf8Get(s, i);
+    if (arIsSkipped(c)) continue;                    // harakat are not drawn
+    if (c > 0xFFFF) c = '?';
+    cp.push_back(c);
+    dir.push_back(textDir(c));
+    if (at < cursor) cur = cp.size();
+  }
+  const int n = cp.size();
+  uint8_t base = 1;
+  for (int i = 0; i < n; i++)
+    if (dir[i]) { base = dir[i]; break; }
+  uint8_t prev = base;
+  for (int i = 0; i < n;) {                          // neutrals follow neighbours
+    if (dir[i]) { prev = dir[i++]; continue; }
+    int j = i;
+    while (j < n && !dir[j]) j++;
+    const uint8_t next = j < n ? dir[j] : base;
+    for (; i < j; i++) dir[i] = prev == next ? prev : base;
+  }
+  std::vector<int> starts;
+  for (int i = 0; i < n; i++)
+    if (!i || dir[i] != dir[i - 1]) starts.push_back(i);
+  starts.push_back(n);
+  const int runs = (int)starts.size() - 1;
+  out.clear();
+  int cursorCell = 0;
+  for (int r = 0; r < runs; r++) {
+    const int q = base == 2 ? runs - 1 - r : r;
+    const int a = starts[q], b = starts[q + 1], at = out.size();
+    const bool here = (int)cur >= a && ((int)cur < b || (b == n && (int)cur == n));
+    if (dir[a] == 2) {
+      std::vector<uint16_t> w(cp.begin() + a, cp.begin() + b);
+      const int m = arShape(w.data(), w.size());
+      for (int i = m - 1; i >= 0; i--) {
+        uint16_t ch = w[i];
+        if (ch == '(') ch = ')';
+        else if (ch == ')') ch = '(';
+        out.push_back({ch, true});
+      }
+      if (here) {
+        std::vector<uint16_t> head(cp.begin() + a, cp.begin() + cur);
+        const int p = head.empty() ? 0 : arShape(head.data(), head.size());
+        cursorCell = at + max(0, m - p);
+      }
+    } else {
+      for (int i = a; i < b; i++) out.push_back({cp[i], cp[i] >= 0x80 && arIsSupported(cp[i])});
+      if (here) cursorCell = at + (cur - a);
+    }
+  }
+  return cursorCell;
+}
+
+// big = 12x18 cells (list rows), else 6x12 Latin / 8x16 Arabic
+static int cellW(const Cell &c, bool big) { return big ? 12 : c.ar ? AR_W : FONT_W; }
+
+static void cvCell(const Canvas &c, int x, int y, const Cell &t, uint16_t color, bool big) {
+  const uint8_t *g = t.ar ? arGlyph(t.ch)
+                          : FONT6X12[(t.ch >= 32 && t.ch <= 126 ? t.ch : '?') - 32];
+  const int sw = t.ar ? AR_W : FONT_W, sh = t.ar ? AR_H : FONT_H;
+  const int w = cellW(t, big), h = big ? 18 : sh;
+  if (!big && !t.ar) y += 2;                         // share a baseline
+  for (int dy = 0; dy < h; dy++) {
+    const int yy = y + dy - c.y;
+    const uint8_t bits = g[dy * sh / h];
+    if (!bits || yy < 0 || yy >= c.h) continue;
+    uint16_t *p = c.px + (size_t)yy * c.w;
+    for (int dx = 0; dx < w; dx++) {
+      const int xx = x + dx - c.x;
+      if ((bits & (0x80 >> (dx * sw / w))) && xx >= 0 && xx < c.w) p[xx] = color;
+    }
+  }
+}
+
+static int textW(const std::string &s, bool big) {
+  std::vector<Cell> cells;
+  layoutText(s, 0, cells);
+  int w = 0;
+  for (const Cell &t : cells) w += cellW(t, big);
+  return w;
+}
+
+static void cvUtf8(const Canvas &c, int x, int y, const std::string &s, uint16_t color, bool big) {
+  std::vector<Cell> cells;
+  layoutText(s, 0, cells);
+  for (const Cell &t : cells) {
+    cvCell(c, x, y, t, color, big);
+    x += cellW(t, big);
+  }
+}
+
+// Shortens to maxW pixels on a character boundary. The last `tail` characters
+// are kept; tail 0 cuts the end, tail -1 keeps only the end.
+static std::string fitText(const std::string &s, int maxW, bool big, int tail) {
+  if (textW(s, big) <= maxW) return s;
+  if (tail < 0) {
+    size_t from = 0;
+    std::string out = s;
+    while (from < s.size() && textW(out, big) > maxW) {
+      from = utf8Next(s, from);
+      out = "~" + s.substr(from);
+    }
+    return out;
+  }
+  size_t back = s.size();
+  for (int i = 0; i < tail; i++) back = utf8Prev(s, back);
+  const std::string end = "~" + s.substr(back);
+  size_t head = back;
+  std::string out = end;
+  while (head) {
+    head = utf8Prev(s, head);
+    out = s.substr(0, head) + end;
+    if (textW(out, big) <= maxW) break;
+  }
+  return out;
+}
+
+static Canvas screenCv() { return {fb[0], 0, 0, SCR_W, SCR_H}; }
+
+// Copies whole screen lines of fb[0] to the panel in one transfer.
+static void blit(int y, int h) {
+  gfx->draw16bitRGBBitmap(0, y, fb[0] + (size_t)y * SCR_W, SCR_W, h);
 }
 
 // Draws whatever part of the playback overlay falls inside the canvas.
@@ -2633,7 +2859,8 @@ static int markIndex(const std::string &path) {
 
 // left behind if power failed during a copy: listed so it can be deleted
 static bool leftover(const char *n) {
-  return (!strncmp(n, "~copy", 5) || !strncmp(n, "~old", 4)) && hasExt(n, ".tmp");
+  return (!strncmp(n, "~copy", 5) || !strncmp(n, "~old", 4) || !strncmp(n, "~ren", 4)) &&
+         hasExt(n, ".tmp");
 }
 
 static void sizeText(char *out, size_t cap, uint64_t b) {
@@ -2760,41 +2987,37 @@ static bool loadDir(const std::string &dir) {
   return true;
 }
 
-static void drawHeader() {
+static void composeHeader() {
   const char *src = cwd.empty() ? "ROOT" : cwd.rfind("/sd", 0) == 0 ? "SD" : "USB";
   std::string path = "/";
   if (!cwd.empty()) {
     size_t slash = cwd.find('/', 1);
     if (slash != std::string::npos) path = cwd.substr(slash);
   }
-  if (path.size() > 26) path = "~" + path.substr(path.size() - 25);
-  char line[54], vol[10];
+  char vol[10], tail[32];
   volumeText(vol, sizeof(vol));
   char sort[8] = "";
   if (!cwd.empty()) {
     static const char *const keys[] = {"NAME", "DATE", "TYPE"};
     snprintf(sort, sizeof(sort), "%s%c", keys[sortKey], sortDesc ? 'v' : '^');
   }
-  char where[40];
-  if (marks.empty()) {
-    snprintf(where, sizeof(where), "%-26.26s", path.c_str());
-  } else {
-    if (path.size() > 16) path = "~" + path.substr(path.size() - 15);
-    snprintf(where, sizeof(where), "%-16.16s %4u sel", path.c_str(), (unsigned)marks.size());
-    where[26] = 0;
+  snprintf(tail, sizeof(tail), "%-5s %s BL%3d%%", sort, vol, brightShown());
+  const Canvas c = screenCv();
+  cvFill(c, 0, 0, SCR_W, 23, C_NAVY);
+  cvFill(c, 0, 23, SCR_W, 1, C_BLACK);
+  cvGlyphs(c, 4, 6, src, C_WHITE);
+  cvUtf8(c, 34, 4, fitText(path, marks.empty() ? 160 : 106, false, -1), C_WHITE, false);
+  if (!marks.empty()) {
+    char n[16];
+    snprintf(n, sizeof(n), "%u sel", (unsigned)marks.size());
+    cvGlyphs(c, 146, 6, n, C_YELLOW);
   }
-  snprintf(line, sizeof(line), "%-4s %-26s %-5s %s BL%3d%%", src, where, sort, vol,
-           brightShown());
-  gfx->fillRect(0, 0, 320, 24, C_NAVY);
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_WHITE);
-  gfx->setCursor(2, 8);
-  gfx->print(line);
+  cvGlyphs(c, 316 - (int)strlen(tail) * 6, 6, tail, C_WHITE);
 }
 
-static void drawRow(int i) {
+static bool composeRow(int i) {
   int row = i - (sel / ROWS) * ROWS;
-  if (row < 0 || row >= ROWS || i >= (int)entries.size()) return;
+  if (row < 0 || row >= ROWS || i >= (int)entries.size()) return false;
   Entry &e = entries[i];
   std::string label = e.name;
   if (e.type == E_DIR) label += "/";
@@ -2832,9 +3055,8 @@ static void drawRow(int i) {
       snprintf(badge, sizeof(badge), "p%lu", (unsigned long)r->pageIndex + 1);
     }
   }
-  const int badgeW = strlen(badge) * 6;                 // text size 1: 6 px/char
-  const size_t maxChars = badgeW ? (320 - 4 - badgeW - 8) / 12 : 26;
-  if (label.size() > maxChars) label = label.substr(0, maxChars - 1) + "~";
+  const int badgeW = strlen(badge) * 6;
+  label = fitText(label, badgeW ? 320 - 4 - badgeW - 8 : 312, true, 0);
 
   int y = LIST_Y + row * ROW_H;
   uint16_t fg = e.type == E_DIR || e.type == E_UP ? C_YELLOW : C_WHITE;
@@ -2847,25 +3069,19 @@ static void drawRow(int i) {
   if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
   const bool marked = !marks.empty() && markIndex(cwd + "/" + e.name) >= 0;
   if (marked) fg = i == sel ? C_DKGRN : C_GREEN;
-  gfx->fillRect(0, y, 320, ROW_H, bg);
-  if (marked) gfx->fillRect(0, y + 1, 3, ROW_H - 2, fg);
-  gfx->setTextSize(2);
-  gfx->setTextColor(fg);
-  gfx->setCursor(4, y + 1);
-  gfx->print(label.c_str());
-  if (badgeW) {
-    gfx->setTextSize(1);
-    gfx->setTextColor(badgeFg);
-    gfx->setCursor(316 - badgeW, y + 5);
-    gfx->print(badge);
-  }
+  const Canvas c = screenCv();
+  cvFill(c, 0, y, SCR_W, ROW_H, bg);
+  if (marked) cvFill(c, 0, y + 1, 3, ROW_H - 2, fg);
+  cvUtf8(c, 4, y, label, fg, true);
+  if (badgeW) cvGlyphs(c, 316 - badgeW, y + 4, badge, badgeFg);
+  return true;
 }
 
 // Left: a note, else the full name of a long entry, else key hints.
 // Right: what is on the clipboard and the cursor position.
-static void drawFooter() {
-  gfx->fillRect(0, 227, 320, 13, C_BLACK);
-  gfx->setTextSize(1);
+static void composeFooter() {
+  const Canvas c = screenCv();
+  cvFill(c, 0, LIST_Y + ROWS * ROW_H, SCR_W, SCR_H - LIST_Y - ROWS * ROW_H, C_BLACK);
   char right[40] = "";
   int used = 0;
   if (!clip.paths.empty())
@@ -2881,26 +3097,39 @@ static void drawFooter() {
     text = footNote;
     color = C_YELLOW;
   } else if (!cwd.empty() && sel > 0 && sel < (int)entries.size() &&
-             entries[sel].name.size() > 20) {
+             textW(entries[sel].name, true) > 240) {
     text = entries[sel].name;
     color = C_WHITE;
   }
-  const size_t room = 51 - strlen(right);
-  if (text.size() > room)            // keep the end: episode numbers, extension
-    text = text.substr(0, room - 17) + "~" + text.substr(text.size() - 16);
-  gfx->setTextColor(color);
-  gfx->setCursor(4, 230);
-  gfx->print(text.c_str());
-  gfx->setTextColor(C_GRAY);
-  gfx->setCursor(316 - (int)strlen(right) * 6, 230);
-  gfx->print(right);
+  const int room = 306 - (int)strlen(right) * 6;
+  cvUtf8(c, 4, 224, fitText(text, room, false, 16), color, false);
+  cvGlyphs(c, 316 - (int)strlen(right) * 6, 226, right, C_GRAY);
+}
+
+static void drawHeader() {
+  composeHeader();
+  blit(0, LIST_Y);
+}
+
+static void drawRow(int i) {
+  if (composeRow(i)) blit(LIST_Y + (i % ROWS) * ROW_H, ROW_H);
+}
+
+static void drawFooter() {
+  composeFooter();
+  blit(LIST_Y + ROWS * ROW_H, SCR_H - LIST_Y - ROWS * ROW_H);
+}
+
+// The whole browser screen into fb[0], without showing it.
+static void composeBrowser() {
+  cvFill(screenCv(), 0, 0, SCR_W, SCR_H, C_BLACK);
+  composeHeader();
+  const int first = (sel / ROWS) * ROWS;
+  for (int i = first; i < first + ROWS; i++) composeRow(i);
+  composeFooter();
 }
 
 static void drawBrowser() {
-  gfx->fillScreen(C_BLACK);
-  drawHeader();
-  int first = (sel / ROWS) * ROWS;
-  for (int i = first; i < first + ROWS; i++) drawRow(i);
   footNote = nullptr;
   noteUntil = 0;
   if (cwd.empty()) {
@@ -2911,7 +3140,8 @@ static void drawBrowser() {
   } else if (entries.size() <= 1) {
     footNote = "No folders or files here";
   }
-  drawFooter();
+  composeBrowser();
+  blit(0, SCR_H);
 }
 
 // Open straight into the only drive that has something to play.
@@ -3137,38 +3367,32 @@ static void toggleShowAll() {
 static int popup(const char *title, const char *note, const char *const *items, int n,
                  bool *all) {
   const int h = 40 + n * 18 + (all ? 12 : 0), y = (SCR_H - h) / 2;
-  gfx->fillRect(12, y, 296, h, C_NAVY);
-  gfx->drawRect(12, y, 296, h, C_WHITE);
-  gfx->setTextSize(2);
-  gfx->setTextColor(C_YELLOW);
-  gfx->setCursor(20, y + 6);
-  gfx->printf("%.23s", title);
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_CYAN);
-  gfx->setCursor(20, y + 26);
-  gfx->printf("%.46s", note);
+  const Canvas cv = screenCv();
+  composeBrowser();
+  cvFill(cv, 12, y, 296, h, C_WHITE);
+  cvFill(cv, 13, y + 1, 294, h - 2, C_NAVY);
+  cvUtf8(cv, 20, y + 3, fitText(title, 280, true, 0), C_YELLOW, true);
+  cvUtf8(cv, 20, y + 22, fitText(note, 280, false, 8), C_CYAN, false);
   int at = 0;
-  bool dirty = true;
+  bool dirty = true, first = true;
   Repeat r = {0, 0};
   r.last = heldVertical(64);         // a held direction does not move at once
   r.next = millis() + 350;
   for (;;) {
     if (dirty) {
-      gfx->setTextSize(2);
       for (int i = 0; i < n; i++) {
         const int iy = y + 38 + i * 18;
-        gfx->fillRect(16, iy, 288, 18, i == at ? C_WHITE : C_NAVY);
-        gfx->setTextColor(i == at ? C_BLACK : C_WHITE);
-        gfx->setCursor(22, iy + 1);
-        gfx->print(items[i]);
+        cvFill(cv, 16, iy, 288, 18, i == at ? C_WHITE : C_NAVY);
+        cvUtf8(cv, 22, iy, items[i], i == at ? C_BLACK : C_WHITE, true);
       }
       if (all) {
-        gfx->fillRect(16, y + h - 12, 288, 10, C_NAVY);
-        gfx->setTextSize(1);
-        gfx->setTextColor(C_CYAN);
-        gfx->setCursor(20, y + h - 11);
-        gfx->printf("Triangle: apply to all remaining [%c]", *all ? 'X' : ' ');
+        cvFill(cv, 16, y + h - 13, 288, 12, C_NAVY);
+        cvGlyphs(cv, 20, y + h - 13, *all ? "Triangle: apply to all remaining [X]"
+                                          : "Triangle: apply to all remaining [ ]", C_CYAN);
       }
+      if (first) blit(0, SCR_H);
+      else blit(y, h);
+      first = false;
       dirty = false;
     }
     const uint16_t k = pollInput();
@@ -3183,18 +3407,18 @@ static int popup(const char *title, const char *note, const char *const *items, 
 
 // Error or result banner; stays until a button is pressed.
 static void banner(uint16_t color, const char *a, const char *b) {
-  gfx->fillRect(0, 70, SCR_W, 100, color);
-  gfx->setTextColor(C_WHITE);
-  gfx->setTextSize(2);
-  gfx->setCursor(8, 82);  gfx->printf("%.25s", a);
-  gfx->setCursor(8, 112); gfx->printf("%.25s", b);
-  gfx->setTextSize(1);
-  gfx->setCursor(8, 154); gfx->print("Press X or O");
+  const Canvas c = screenCv();
+  cvFill(c, 0, 70, SCR_W, 100, color);
+  cvUtf8(c, 8, 80, fitText(a, 300, true, 0), C_WHITE, true);
+  cvUtf8(c, 8, 110, fitText(b, 300, true, 4), C_WHITE, true);
+  cvGlyphs(c, 8, 152, "Press X or O", C_WHITE);
+  blit(70, 100);
   while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
 }
 
 static const char *fsText(FsResult r) {
   switch (r) {
+    case FS_EXISTS:    return "Name already exists";
     case FS_SAME:      return "Source is this folder";
     case FS_INTO_SELF: return "Folder into itself";
     case FS_TYPE:      return "File/folder name clash";
@@ -3234,11 +3458,12 @@ static bool jobTick(FsJob &job) {
   if (!jobDrawn || millis() - jobDrawn > 250) {
     jobDrawn = millis() | 1;
     const unsigned pct = job.total ? (unsigned)(min(job.done, job.total) * 100 / job.total) : 0;
-    gfx->fillRect(0, 80, SCR_W, 100, C_BLACK);
+    gfx->fillRect(0, 108, SCR_W, 74, C_BLACK);
+    cvFill(screenCv(), 0, 82, SCR_W, 24, C_BLACK);
+    cvUtf8(screenCv(), 10, 85, fitText(job.name, 300, true, 8), C_WHITE, true);
+    blit(82, 24);
     gfx->setTextSize(2);
     gfx->setTextColor(C_WHITE);
-    gfx->setCursor(10, 86);
-    gfx->printf("%.25s", job.name.c_str());
     gfx->setCursor(10, 116);
     gfx->printf("%u%%", pct);
     gfx->setCursor(10, 144);
@@ -3425,23 +3650,22 @@ static void properties(const std::vector<std::string> &items) {
     if (r == FS_CANCELLED) return;
     if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
   }
-  gfx->fillScreen(C_BLACK);
-  gfx->setTextSize(1);
-  gfx->setTextColor(C_WHITE);
+  const Canvas cv = screenCv();
+  cvFill(cv, 0, 0, SCR_W, SCR_H, C_BLACK);
   int y = 8;
-  auto line = [&](const char *text) {
-    gfx->setCursor(6, y);
-    gfx->print(text);
-    y += 12;
+  auto line = [&](const std::string &text) {
+    cvUtf8(cv, 6, y, text, C_WHITE, false);
+    y += 16;
   };
   char buf[64], a[12], b[12];
   if (list.size() == 1) {
     const std::string &p = list[0];
     const bool isDir = stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     line("Path:");
-    for (size_t i = 0; i < p.size() && i < 52 * 6; i += 52) {
-      snprintf(buf, sizeof(buf), "%.52s", p.c_str() + i);
-      line(buf);
+    for (size_t from = 0, to = 0; from < p.size() && y < 110; from = to) {
+      while (to < p.size() && textW(p.substr(from, utf8Next(p, to) - from), false) <= 306)
+        to = utf8Next(p, to);
+      line(p.substr(from, to - from));
     }
     const char *dot = strrchr(leafOf(p), '.');
     snprintf(buf, sizeof(buf), "Type: %s %s", isDir ? "folder" : "file",
@@ -3477,21 +3701,332 @@ static void properties(const std::vector<std::string> &items) {
   } else {
     line("Drive space: not available");
   }
-  gfx->setCursor(6, 225);
-  gfx->print("X or O: back");
+  cvGlyphs(cv, 6, 224, "X or O: back", C_WHITE);
+  blit(0, SCR_H);
   while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
 }
 
+// ------------------------------------------------------------------- names
+static const char *nameProblem(const std::string &n) {
+  if (n.empty()) return "Name is empty";
+  if (n.size() > 255) return "Name is too long";
+  if (n[0] == '.') return "Cannot start with a dot";
+  if (n[0] == ' ') return "Cannot start with space";
+  if (n.back() == '.' || n.back() == ' ') return "No dot/space at the end";
+  for (const char ch : n)
+    if ((uint8_t)ch < 32 || ch == 127 || strchr("\\/:*?\"<>|", ch)) return "Not allowed \\/:*?\"<>|";
+  if (!strcasecmp(n.c_str(), "System Volume Information")) return "Reserved name";
+  return nullptr;
+}
+
+// The on-screen keys, one UTF-8 character each.
+static std::vector<std::string> promptKeys(bool caps) {
+  std::string all;
+  if (ps2Arabic) {
+    all = "ابتثجحخدذرزسشصضطظعغفقكلمنهويةىءأإآئؤ";
+    all += caps ? "٠١٢٣٤٥٦٧٨٩" : "0123456789";
+    all += "_-. ";
+  } else {
+    all = "abcdefghijklmnopqrstuvwxyz0123456789_-.() ";
+    if (caps)
+      for (char &ch : all) ch = toupper((uint8_t)ch);
+  }
+  std::vector<std::string> keys;
+  for (size_t i = 0; i < all.size();) {
+    const size_t next = utf8Next(all, i);
+    keys.push_back(all.substr(i, next - i));
+    i = next;
+  }
+  return keys;
+}
+
+static void drawPrompt(const char *title, const std::string &text, size_t cur, bool osk,
+                       bool caps, int row, int col) {
+  const Canvas c = screenCv();
+  cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
+  cvFill(c, 0, 0, SCR_W, 23, C_NAVY);
+  cvUtf8(c, 6, 3, title, C_WHITE, true);
+  cvUtf8(c, 290, 3, ps2Arabic ? "AR" : "EN", C_YELLOW, true);
+
+  cvFill(c, 4, 29, 312, 28, C_GRAY);
+  cvFill(c, 5, 30, 310, 26, C_BLACK);
+  std::vector<Cell> cells;
+  const int at = layoutText(text, cur, cells);
+  int width = 0, cursorX = 0;
+  for (size_t i = 0; i < cells.size(); i++) {
+    if ((int)i < at) cursorX += 12;
+    width += 12;
+  }
+  int x = textRtl(text) ? 308 - width : 10;          // Arabic names hug the right
+  if (x + cursorX < 10) x = 10 - cursorX;            // keep the cursor in view
+  if (x + cursorX > 308) x = 308 - cursorX;
+  for (const Cell &t : cells) {
+    if (x >= 7 && x <= 301) cvCell(c, x, 34, t, C_WHITE, true);
+    x += 12;
+  }
+  cvFill(c, x - width + cursorX - 1, 33, 2, 20, C_YELLOW);
+
+  if (!osk) {
+    cvGlyphs(c, 40, 90, "Type on the keyboard", C_WHITE);
+    cvGlyphs(c, 40, 110, "Enter: OK      Esc: cancel", C_GRAY);
+    cvGlyphs(c, 40, 126, "Alt+Shift or F12: EN / AR", C_GRAY);
+    cvGlyphs(c, 40, 142, "Any pad button: on-screen keys", C_GRAY);
+  } else {
+    const std::vector<std::string> keys = promptKeys(caps);
+    const int n = keys.size(), rows = (n + 9) / 10;
+    for (int i = 0; i < n; i++) {
+      const int kx = 5 + (i % 10) * 31, ky = 64 + (i / 10) * 24;
+      const bool on = row == i / 10 && col == i % 10;
+      cvFill(c, kx, ky, 29, 22, on ? C_WHITE : C_NAVY);
+      const std::string label = keys[i] == " " ? "SP" : keys[i];
+      cvUtf8(c, kx + (29 - textW(label, true)) / 2, ky + 2, label, on ? C_BLACK : C_WHITE, true);
+    }
+    const char *const fn[] = {"EN/AR", "Caps", "Bksp", "OK", "Cancel"};
+    for (int i = 0; i < 5; i++) {
+      const int kx = 5 + i * 62, ky = 64 + rows * 24 + 2;
+      const bool on = row == rows && col == i;
+      cvFill(c, kx, ky, 60, 22, on ? C_WHITE : i == 1 && caps ? C_DKGRN : C_NAVY);
+      cvUtf8(c, kx + (60 - textW(fn[i], false)) / 2, ky + 3, fn[i], on ? C_BLACK : C_WHITE, false);
+    }
+    cvGlyphs(c, 4, 214, "Or just type on a PS/2 keyboard", C_GRAY);
+    cvGlyphs(c, 2, 227, "[]:erase L1/R1:cursor TRI:EN/AR START:ok O:cancel", C_GRAY);
+  }
+  blit(0, SCR_H);
+}
+
+// Edits `name` for an entry of `dir`. `original` is empty for a new folder.
+// Returns false on cancel, or when a rename changes nothing.
+static bool namePrompt(const char *title, const std::string &dir, const std::string &original,
+                       std::string &name) {
+  enum Act { NA_NONE, NA_OK, NA_CANCEL, NA_INSERT, NA_ERASE, NA_DEL, NA_LEFT, NA_RIGHT, NA_HOME, NA_END };
+  std::string text = name;
+  size_t cur = text.size();
+  struct stat st;
+  const size_t dot = text.rfind('.');
+  if (!original.empty() && dot != std::string::npos && dot &&
+      !(stat((dir + "/" + original).c_str(), &st) == 0 && S_ISDIR(st.st_mode)))
+    cur = dot;                       // just before ".ext"
+  bool osk = !ps2Present(), caps = false, dirty = true, result = false;
+  int row = 0, col = 0;
+  Repeat rv = {heldVertical(64), millis() + 350}, rh = {heldHorizontal(64), millis() + 350};
+  Ps2Event e;
+  while (ps2Next(e)) {}              // nothing typed earlier belongs here
+  typing = true;
+  startTapped = false;
+  for (;;) {
+    if (dirty) { drawPrompt(title, text, cur, osk, caps, row, col); dirty = false; }
+    if (driveOfPath(dir) == DRIVE_USB && storageUsbRemoved()) break;
+    Act act = NA_NONE;
+    std::string ins;
+    const uint16_t k = pollInput();
+    if (ps2Present() && ps2Next(e)) {
+      osk = false;
+      dirty = true;
+      switch (e.key) {
+        case K2_CHAR:  act = NA_INSERT; ins = e.text; break;
+        case K2_ENTER: if (!e.repeat) act = NA_OK; break;
+        case K2_ESC:   act = NA_CANCEL; break;
+        case K2_BKSP:  act = NA_ERASE; break;
+        case K2_DEL:   act = NA_DEL; break;
+        case K2_LEFT:  act = NA_LEFT; break;
+        case K2_RIGHT: act = NA_RIGHT; break;
+        case K2_HOME:  act = NA_HOME; break;
+        case K2_END:   act = NA_END; break;
+        default: break;
+      }
+    }
+    const int v = repeatStep(rv, heldVertical(64), 350, 130);
+    const int h = repeatStep(rh, heldHorizontal(64), 350, 110);
+    const bool rtl = textRtl(text);                  // left on screen = forward
+    if (startTapped) { startTapped = false; act = NA_OK; }
+    else if (k & PAD_CIRCLE) act = NA_CANCEL;
+    else if (k & PAD_SQUARE) act = NA_ERASE;
+    else if (k & PAD_L1) act = NA_LEFT;
+    else if (k & PAD_R1) act = NA_RIGHT;
+    else if (k & PAD_TRIANGLE) { ps2Arabic = !ps2Arabic; dirty = true; }
+    else if (v || h || (k & PAD_CROSS)) {
+      dirty = true;
+      if (!osk) {
+        osk = true;                  // the first press only brings the keys up
+      } else {
+        const std::vector<std::string> keys = promptKeys(caps);
+        const int n = keys.size(), rows = (n + 9) / 10;
+        if (v) {
+          const bool fromFn = row == rows;
+          row = (row + v + rows + 1) % (rows + 1);
+          if (row == rows && !fromFn) col /= 2;
+          else if (row != rows && fromFn) col *= 2;
+        }
+        const int len = row == rows ? 5 : min(10, n - row * 10);
+        col = h ? (min(col, len - 1) + h + len) % len : min(col, len - 1);
+        if ((k & PAD_CROSS) && !v && !h) {
+          if (row < rows) { act = NA_INSERT; ins = keys[row * 10 + col]; }
+          else if (col == 0) ps2Arabic = !ps2Arabic;
+          else if (col == 1) caps = !caps;
+          else act = col == 2 ? NA_ERASE : col == 3 ? NA_OK : NA_CANCEL;
+        }
+      }
+    }
+    // the key grids differ in size between languages
+    const int count = promptKeys(caps).size(), rows = (count + 9) / 10;
+    row = min(row, rows);
+    col = min(col, (row == rows ? 5 : min(10, count - row * 10)) - 1);
+
+    if (act != NA_NONE) dirty = true;
+    if (act == NA_CANCEL) break;
+    if (act == NA_INSERT && text.size() + ins.size() <= 255) {
+      text.insert(cur, ins);
+      cur += ins.size();
+    } else if (act == NA_ERASE && cur) {
+      const size_t from = utf8Prev(text, cur);
+      text.erase(from, cur - from);
+      cur = from;
+    } else if (act == NA_DEL && cur < text.size()) {
+      text.erase(cur, utf8Next(text, cur) - cur);
+    } else if (act == NA_LEFT || act == NA_RIGHT) {
+      // keyboard and L1/R1 move the way the arrow points, also in Arabic
+      const bool back = (act == NA_LEFT) != rtl;
+      cur = back ? utf8Prev(text, cur) : utf8Next(text, cur);
+    } else if (act == NA_HOME) {
+      cur = 0;
+    } else if (act == NA_END) {
+      cur = text.size();
+    } else if (act == NA_OK) {
+      if (!original.empty() && text == original) break;
+      const char *problem = nameProblem(text);
+      const std::string full = dir + "/" + text;
+      if (!problem && full.size() > 500) problem = "Path is too long";
+      if (!problem && stat(full.c_str(), &st) == 0 &&
+          (original.empty() || strcasecmp(text.c_str(), original.c_str())))
+        problem = "Name already exists";
+      if (!problem) { name = text; result = true; break; }
+      typing = false;
+      banner(0xA000, problem, text.c_str());
+      typing = true;
+    }
+    delay(5);
+  }
+  typing = false;
+  startTapped = false;
+  kbKey = 0;
+  return result;
+}
+
+static const char *pendingNote = nullptr;   // shown after the next full redraw
+
+// Rewrites a stored path if it is, or lies inside, the renamed entry.
+static void repath(std::string &p, const std::string &from, const std::string &to) {
+  if (p.compare(0, from.size(), from) == 0 && (p.size() == from.size() || p[from.size()] == '/'))
+    p = to + p.substr(from.size());
+}
+
+static void selectName(const std::string &name) {
+  for (size_t i = 0; i < entries.size(); i++)
+    if (entries[i].name == name) sel = i;
+}
+
+static void renameItem(const std::string path) {
+  const size_t slash = path.rfind('/');
+  const std::string dir = path.substr(0, slash), original = path.substr(slash + 1);
+  std::string name = original;
+  if (!namePrompt("Rename", dir, original, name)) return;
+  const std::string to = dir + "/" + name;
+  const std::string keep = entries[sel].name;
+  const int old = sel;
+  FsJob job = {nullptr, 0, 0, 0, 0, "", nullptr, ringMoved};
+  beginWrite();
+  const FsResult r = fsRename(path, name, job);
+  if (ringDirty) ringSave();
+  writing = false;
+  if (r != FS_OK) {
+    banner(0xA000, "Rename failed", fsText(r));
+  } else {
+    for (std::string &p : marks) repath(p, path, to);
+    for (std::string &p : clip.paths) repath(p, path, to);
+    repath(cwd, path, to);
+    space[driveOfPath(to)].valid = false;
+  }
+  std::string dirNow = cwd;
+  if (!loadDir(dirNow)) {
+    loadRoot();
+  } else {
+    sel = min(old, (int)entries.size() - 1);
+    selectName(keep);
+    if (r == FS_OK && cwd == dir) {
+      selectName(name);
+      // a new extension may have hidden it: hidden files are never left marked
+      if (entries[sel].name != name) {
+        const int m = markIndex(to);
+        if (m >= 0) marks.erase(marks.begin() + m);
+        pendingNote = "Renamed (now hidden: unsupported type)";
+      }
+    }
+  }
+  endWrite();
+}
+
+static void newFolder() {
+  std::string name = fsNextFolderName(cwd);
+  if (!namePrompt("New folder", cwd, "", name)) return;
+  beginWrite();
+  const FsResult r = fsNewFolder(cwd, name);
+  writing = false;
+  if (r != FS_OK) banner(0xA000, "New folder failed", fsText(r));
+  refresh(name);
+  endWrite();
+}
+
+static void showPendingNote() {
+  if (pendingNote) flashNote(pendingNote);
+  pendingNote = nullptr;
+}
+
+// Keys with no pad equivalent. Returns true if the key was used up.
+static bool browserKey(uint8_t key) {
+  const int n = entries.size();
+  if (key == K2_CHAR) {
+    if (!strcmp(kbText, "+") || !strcmp(kbText, "=") || !strcmp(kbText, "-")) return false;
+    if (!strcmp(kbText, " ")) {
+      dragBegin();                   // same as a tap on L3
+      if (dragging) dragFinish();
+      return true;
+    }
+    const size_t len = strlen(kbText);               // jump to the next such name
+    for (int i = 1; i <= n; i++) {
+      const int at = (sel + i) % n;
+      if (strncasecmp(entries[at].name.c_str(), kbText, len)) continue;
+      sel = at;
+      drawBrowser();
+      break;
+    }
+    return true;
+  }
+  if (key == K2_HOME || key == K2_END) {
+    sel = key == K2_HOME ? min(cwd.empty() ? 0 : 1, n - 1) : n - 1;
+    drawBrowser();
+    return true;
+  }
+  if (cwd.empty()) return true;
+  const std::vector<std::string> t = targets();
+  if (key == K2_DEL && !t.empty()) deleteItems(t);
+  else if (key == K2_F2 && t.size() == 1) renameItem(t[0]);
+  else return true;
+  drawBrowser();
+  showPendingNote();
+  return true;
+}
+
 static void actionMenu() {
-  enum Act { A_COPY, A_MOVE, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL };
-  const char *items[10];
-  Act acts[10];
+  enum Act { A_COPY, A_MOVE, A_RENAME, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL };
+  const char *items[12];
+  Act acts[12];
   int n = 0;
   auto add = [&](const char *text, Act a) { items[n] = text; acts[n++] = a; };
   const std::vector<std::string> t = targets();
   if (!t.empty()) {
     add("Copy to clipboard", A_COPY);
     add("Move to clipboard", A_MOVE);
+    if (t.size() == 1) add("Rename", A_RENAME);
   }
   if (!cwd.empty()) {
     if (!clip.paths.empty()) add("Paste here", A_PASTE);
@@ -3518,16 +4053,8 @@ static void actionMenu() {
       marks.clear();
       break;
     case A_PASTE: pasteClip(); break;
-    case A_NEW: {
-      std::string made;
-      beginWrite();
-      const FsResult r = fsNewFolder(cwd, made);
-      writing = false;
-      if (r != FS_OK) banner(0xA000, "New folder failed", fsText(r));
-      refresh(made);
-      endWrite();
-      break;
-    }
+    case A_NEW: newFolder(); break;
+    case A_RENAME: renameItem(t[0]); break;
     case A_SHOW: toggleShowAll(); break;
     case A_ALL:
       marks.clear();
@@ -3540,20 +4067,20 @@ static void actionMenu() {
     default: break;
   }
   drawBrowser();
+  showPendingNote();
 }
 
 // -------------------------------------------------------------------- main
 // Copy / delete walk folders recursively, so the default 8 KB is too tight.
 // Keep this down here: the macro expands to a function, and Arduino puts its
 // generated prototypes above the first one, which must come after the types.
-SET_LOOP_TASK_STACK_SIZE(16 * 1024);
-
 static bool autoPick = true;         // until the first button press
-
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 void setup() {
   Serial.begin(115200);
   pinMode(BTN_BOOT, INPUT_PULLUP);
   padBegin();
+  ps2Begin();
   if (!gfx->begin(TFT_SPI_HZ)) Serial.println("gfx begin failed");
   gfx->fillScreen(C_BLACK);
   gfx->setTextWrap(false);
@@ -3625,6 +4152,14 @@ void loop() {
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k |= step < 0 ? PAD_UP : PAD_DOWN;
   if (dragging && !(padHeld & PAD_L3)) dragFinish();
+  const uint8_t key = kbKey;
+  kbKey = 0;
+  if (key && !dragging && browserKey(key)) {
+    lastKey = millis();
+    autoPick = false;
+    startTapped = false;
+    return;
+  }
   if (!k) {
     if (millis() - lastKey > 3000) savePrefs();
     delay(5);
@@ -3652,7 +4187,11 @@ void loop() {
     if (k & PAD_L1)   sel = max(0, sel - ROWS);
     if (k & PAD_R1)   sel = min(n - 1, sel + ROWS);
   }
-  if (k & (PAD_R2 | PAD_L2)) { adjustBrightness(k); drawHeader(); }
+  if (k & (PAD_R2 | PAD_L2)) {
+    const int was = backlight;
+    adjustBrightness(k);
+    if (backlight != was) drawHeader();    // no redraw at the limits
+  }
   if (sel != old) {
     if (sel / ROWS != old / ROWS) drawBrowser();
     else { drawRow(old); drawRow(sel); drawFooter(); }
