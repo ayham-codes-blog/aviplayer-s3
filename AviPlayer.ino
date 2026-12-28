@@ -247,7 +247,8 @@ struct TextDoc {
 };
 struct TextPos { uint32_t line; int sub; };          // sub = wrapped row
 struct Clip { std::vector<std::string> paths; bool move; Drive drive; uint32_t gen; };
-struct Space { bool valid; uint32_t gen; uint64_t total, freeBytes; };
+// valid: a value is cached. live: measured on this boot, on mount number gen.
+struct Space { bool valid; uint32_t gen; uint64_t total, freeBytes; bool live; };
 static uint8_t *jpegSlot[JPEG_SLOTS];
 static uint16_t *fb[2];
 static uint8_t *ioBuf, *audioStore;
@@ -708,6 +709,17 @@ static void message(const char *a, const char *b = "") {
   gfx->setTextSize(2);
   gfx->setCursor(10, 90);  gfx->print(a);
   gfx->setCursor(10, 130); gfx->print(b);
+}
+
+// Tiny top-left marker drawn straight to the panel. The next redraw covers it,
+// so it stays visible only if the call after it does not return.
+static bool drawStage = true;        // mark the first redraw of a new listing
+static void stage(const char *what) {
+  gfx->fillRect(0, 0, 40, 10, C_BLACK);
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_YELLOW);
+  gfx->setCursor(1, 1);
+  gfx->print(what);
 }
 
 static void fatal(const char *why) {
@@ -3936,14 +3948,34 @@ static void sizeText(char *out, size_t cap, uint64_t b) {
   else snprintf(out, cap, "%.1fGB", b / 1073741824.0);
 }
 
-// Cached: asked again only after a new mount or a write.
-static const Space &spaceOf(Drive d) {
+// Free space can mean reading the whole FAT, so it is measured only on request
+// (Info, paste, delete). The last result is kept in nvs_apps.
+struct SavedSpace { uint64_t total[2], freeBytes[2]; };
+
+static void loadSpace() {
+  SavedSpace v = {};
+  size_t len = sizeof(v);
+  if (!ringStored || nvs_get_blob(ringNvs, "space", &v, &len) != ESP_OK || len != sizeof(v)) return;
+  for (int i = 0; i < 2; i++)
+    if (v.total[i] && v.freeBytes[i] <= v.total[i])
+      space[i] = {true, 0, v.total[i], v.freeBytes[i], false};
+}
+
+static bool measureSpace(Drive d) {
+  if (!storageMounted(d)) return false;
+  stage("M:free");
+  uint64_t total = 0, avail = 0;
+  if (!storageSpace(d, total, avail)) return false;
   Space &s = space[d];
-  if (!s.valid || s.gen != storageGeneration(d)) {
-    s.gen = storageGeneration(d);
-    s.valid = storageSpace(d, s.total, s.freeBytes);
+  const bool changed = !s.valid || s.total != total || s.freeBytes != avail;
+  s = {true, storageGeneration(d), total, avail, true};
+  if (changed && ringStored) {
+    SavedSpace v = {};
+    for (int i = 0; i < 2; i++)
+      if (space[i].valid) { v.total[i] = space[i].total; v.freeBytes[i] = space[i].freeBytes; }
+    if (nvs_set_blob(ringNvs, "space", &v, sizeof(v)) == ESP_OK) nvs_commit(ringNvs);
   }
-  return s;
+  return true;
 }
 
 // Media only: decides where the player opens at boot.
@@ -3969,6 +4001,7 @@ static bool hasPlayable(const std::string &dir) {
 static std::string playableDir(Drive d) {
   if (!storageMounted(d)) return "";
   std::string root = d == DRIVE_SD ? "/sd" : "/usb";
+  stage("M:scan");
   if (hasPlayable(root + VIDEO_DIR)) return root + VIDEO_DIR;
   if (hasPlayable(root)) return root;
   return "";
@@ -3979,6 +4012,7 @@ static void loadRoot() {
   marks.clear();                     // marks do not survive leaving a drive
   dragging = false;
   listCut = false;
+  drawStage = true;
   entries = {{"[SD]", E_DRIVE, 0, 0, false}, {"[USB]", E_DRIVE, 0, 0, false}};
   sel = 0;
 }
@@ -4087,8 +4121,10 @@ static void openStep(const char *what) {
 
 static bool loadDir(const std::string &dir) {
   openStep("Opening 2/4: reading folder");
+  stage("M:open");
   DIR *d = opendir(dir.c_str());
   if (!d) return false;
+  drawStage = true;
   if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
   cwd = dir;
   cwdGen = storageGeneration(driveOfPath(dir));
@@ -4096,6 +4132,7 @@ static bool loadDir(const std::string &dir) {
   entries.clear();
   timesLoaded = listCut = false;
   entries.push_back({"..", E_UP, 0, 0, false});
+  stage("M:scan");
   for (;;) {
     dirent *e = readdir(d);
     if (!e) break;
@@ -4162,12 +4199,13 @@ static void composeDrive(int i) {
   uint16_t color = i == 0 ? T_OK : T_ACC;
   int fill = 0;
   if (up) {
-    const Space &s = spaceOf((Drive)i);
+    const Space &s = space[i];               // cached only: never measures here
     if (s.valid && s.total) {
+      const bool now = s.live && s.gen == storageGeneration((Drive)i);
       char a[16], b[16];
       spaceText(a, sizeof(a), s.freeBytes);
       spaceText(b, sizeof(b), s.total);
-      snprintf(line, sizeof(line), "%s free of %s", a, b);
+      snprintf(line, sizeof(line), "%s free of %s%s", a, b, now ? "" : " (last)");
       const uint64_t used = s.total > s.freeBytes ? s.total - s.freeBytes : 0;
       const unsigned pct = (unsigned)(used * 100 / s.total);
       if (pct >= 95) color = 0xF800;
@@ -4176,7 +4214,7 @@ static void composeDrive(int i) {
       if (used && !fill) fill = 1;
       snprintf(pctText, sizeof(pctText), "%u%% used", pct);
     } else {
-      snprintf(line, sizeof(line), "mounted, space unknown");
+      snprintf(line, sizeof(line), "Press Info for space");
     }
   }
   cvGlyphs(c, 310 - (int)strlen(pctText) * 6, y + 7, pctText, color);
@@ -4338,6 +4376,8 @@ static void drawBrowser() {
   } else if (entries.size() <= 1) {
     footNote = "No folders or files here";
   }
+  if (drawStage && (storageMounted(DRIVE_SD) || storageMounted(DRIVE_USB))) stage("M:draw");
+  drawStage = false;
   composeBrowser();
   blit(0, SCR_H);
 }
@@ -4455,6 +4495,7 @@ static void openSelected() {
   std::string dir;
   if (e.type == E_DRIVE) {
     openStep("Opening 1/4: checking drive");
+    stage("M:open");
     if (sel == DRIVE_SD && !storageRetrySD()) {
       message("No SD card", "Insert FAT32 media");
       waitMs(1500);
@@ -4725,7 +4766,6 @@ static void refresh(const std::string &select) {
   const int old = sel;
   const Drive d = driveOfPath(cwd);
   std::string dir = cwd;
-  space[DRIVE_SD].valid = space[DRIVE_USB].valid = false;
   marks.clear();
   if (stale(d, cwdGen)) { loadRoot(); return; }
   while (!loadDir(dir)) {
@@ -4772,8 +4812,9 @@ static void pasteClip() {
     if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
   }
   if (!move || clip.drive != to) {             // a rename needs no room
-    uint64_t total = 0, avail = 0;
-    if (!storageSpace(to, total, avail)) { banner(0xA000, "Paste failed", "Cannot read drive"); return; }
+    message("Measuring space...");
+    if (!measureSpace(to)) { banner(0xA000, "Paste failed", "Cannot read drive"); return; }
+    const uint64_t avail = space[to].freeBytes;
     if (need.needed > avail) {
       char a[12], b[12], line[40];
       sizeText(a, sizeof(a), need.needed);
@@ -4814,6 +4855,11 @@ static void pasteClip() {
   else if (r != FS_OK) banner(0xA000, fsText(r), failed.c_str());
   else if (job.skipped) banner(C_NAVY, "Done", "Some items skipped");
   if (move) pruneClip();               // keep only what is still to be moved
+  if (!menuWanted) {
+    message("Measuring space...");
+    measureSpace(to);
+    if (move && clip.drive != to) measureSpace(clip.drive);
+  }
   refresh("");
   endWrite();
 }
@@ -4850,6 +4896,10 @@ static void deleteItems(const std::vector<std::string> &items) {
   writing = false;
   if (r != FS_OK && !menuWanted) banner(0xA000, fsText(r), job.name.c_str());
   pruneClip();
+  if (!menuWanted) {
+    message("Measuring space...");
+    measureSpace(driveOfPath(cwd));
+  }
   refresh("");
   endWrite();
 }
@@ -4867,6 +4917,8 @@ static void properties(const std::vector<std::string> &items) {
     if (r == FS_CANCELLED) return;
     if (r != FS_OK) { banner(0xA000, fsText(r), leafOf(p)); return; }
   }
+  message("Measuring space...");
+  const bool measured = measureSpace(d);
   const Canvas cv = screenCv();
   cvFill(cv, 0, 0, SCR_W, SCR_H, C_BLACK);
   int y = 8;
@@ -4909,8 +4961,8 @@ static void properties(const std::vector<std::string> &items) {
     line(buf);
   }
   y += 8;
-  const Space &sp = spaceOf(d);
-  if (sp.valid) {
+  const Space &sp = space[d];
+  if (measured) {
     sizeText(a, sizeof(a), sp.freeBytes);
     sizeText(b, sizeof(b), sp.total);
     snprintf(buf, sizeof(buf), "%s drive: %s free of %s", d == DRIVE_SD ? "SD" : "USB", a, b);
@@ -5161,7 +5213,6 @@ static void renameItem(const std::string path) {
     for (std::string &p : marks) repath(p, path, to);
     for (std::string &p : clip.paths) repath(p, path, to);
     repath(cwd, path, to);
-    space[driveOfPath(to)].valid = false;
   }
   std::string dirNow = cwd;
   if (!loadDir(dirNow)) {
@@ -5341,6 +5392,7 @@ void setup() {
   storageBegin(3000);
   ringLoad();
   loadPrefs();
+  loadSpace();
   startScreen();
   drawBrowser();
   if (!ringStored) {
