@@ -101,7 +101,21 @@
 #define C_WHITE  0xFFFF
 #define C_GRAY   0x8410
 #define C_YELLOW 0xFFE0
-#define C_NAVY   0x0010
+#define RGB16(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+#define C_NAVY   RGB16(30, 40, 62)            // slate: bars, keys, popups
+// browser theme: dark slate
+#define T_BG     RGB16(16, 20, 30)
+#define T_BAR    RGB16(26, 33, 48)
+#define T_SEL    RGB16(46, 60, 88)
+#define T_LINE   RGB16(52, 64, 88)
+#define T_ACC    RGB16(88, 170, 255)
+#define T_TEXT   RGB16(232, 236, 244)
+#define T_MUTED  RGB16(142, 154, 176)
+#define T_DIR    RGB16(240, 204, 120)
+#define T_IMG    RGB16(128, 208, 232)
+#define T_TXT    RGB16(232, 164, 204)
+#define T_CBZ    RGB16(244, 162, 96)
+#define T_OK     RGB16(118, 220, 156)
 #define C_GREEN  0x07E0
 #define C_DKGRN  0x0320
 #define C_CYAN   0x07FF
@@ -213,7 +227,7 @@ struct ImgView { float cx, cy; int zoom; };
 struct Canvas { uint16_t *px; int x, y, w, h; };
 struct Cell { uint16_t ch; bool ar; };               // one laid-out character
 struct JpegSrc { ByteSrc *src; size_t have, pos; uint32_t polled; bool cancel; };
-struct Entry { std::string name; uint8_t type; uint32_t mtime; uint32_t size; bool sized; };
+struct Entry { std::string name; uint8_t type; uint32_t mtime; uint32_t size; bool sized; uint8_t twin; };
 struct Repeat { int last; uint32_t next; };          // auto-repeat for held keys
 struct TextDoc {
   int fd;
@@ -257,6 +271,13 @@ static volatile int volumePct = VOL_DEFAULT;    // 0..200
 static volatile int speedPct = 100;        // 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
+// Video picture mode: per-channel tone tables applied to decoded frames.
+// 32 + 64 + 32 entries, already shifted into place = 256 bytes.
+enum { PIC_STD, PIC_SOFT, PIC_VIVID, PIC_MODES };
+static uint8_t picMode = PIC_STD;
+static uint16_t lutR[32], lutG[64], lutB[32];
+static bool picAsked = false;              // Select+Triangle or the V key
+static bool videoActive = false;
 static uint32_t hudRate = 0;               // file sample rate, 0 = no sound
 static PlayMode playMode = MODE_ONCE;
 
@@ -300,6 +321,32 @@ struct MediaClock {
     return us > base ? us : base;
   }
 };
+
+// ------------------------------------------------------------ picture modes
+static float toneCurve(float x) {
+  if (picMode == PIC_SOFT) {         // lift shadows, hold back highlights
+    x += 0.08f * x * (1.0f - x);
+    return (16.0f + 219.0f * x) / 255.0f;
+  }
+  if (picMode == PIC_VIVID) return x + 0.5f * (x * x * (3.0f - 2.0f * x) - x);
+  return x;
+}
+
+static void buildPicLut() {
+  for (int i = 0; i < 64; i++) lutG[i] = (uint16_t)(toneCurve(i / 63.0f) * 63.0f + 0.5f) << 5;
+  for (int i = 0; i < 32; i++) {
+    const uint16_t v = (uint16_t)(toneCurve(i / 31.0f) * 31.0f + 0.5f);
+    lutR[i] = v << 11;
+    lutB[i] = v;
+  }
+}
+
+static void __attribute__((optimize("O2"))) applyPicLut(uint16_t *px, size_t n) {
+  for (uint16_t *end = px + n; px < end; px++) {
+    const uint32_t c = *px;
+    *px = lutR[c >> 11] | lutG[(c >> 5) & 63] | lutB[c & 31];
+  }
+}
 
 // ------------------------------------------------------------- file kinds
 static bool hasExt(const char *n, const char *ext) {
@@ -525,6 +572,9 @@ static uint16_t pollInput() {
   rawAt = millis();
   uint16_t kbHeld = 0, kbTap = 0;
   if (!typing) kbPoll(kbHeld, kbTap);
+  if (!typing && kbKey == K2_CHAR &&
+      (!strcmp(kbText, "v") || !strcmp(kbText, "V") || !strcmp(kbText, "ر")))
+    picAsked = true;
   if (ps2MenuAsked) {                // Ctrl+Alt+Esc or F10
     ps2MenuAsked = false;
     backToMenu();
@@ -549,6 +599,7 @@ static uint16_t pollInput() {
   static bool selectClean = false;
   if (pressed & PAD_SELECT) selectClean = true;
   if ((held & PAD_SELECT) && (held & ~PAD_SELECT)) selectClean = false;
+  if ((pressed & PAD_TRIANGLE) && (held & PAD_SELECT)) picAsked = true;
   if (held & PAD_SELECT) return tap;
   pressed &= ~PAD_SELECT;
   if ((released & PAD_SELECT) && selectClean) pressed |= PAD_SELECT;
@@ -605,6 +656,14 @@ static void adjustBrightness(uint16_t k) {
 }
 
 static void playbackKeys(uint16_t k) {
+  if (picAsked) {
+    picAsked = false;
+    if (videoActive) {
+      picMode = (picMode + 1) % PIC_MODES;
+      buildPicLut();
+      if (!hudPersist) hudUntil = millis() + HUD_MS;
+    }
+  }
   if (!k) return;
   bool flash = false;                // brief overlay after a setting changed
   if (k & (PAD_CIRCLE | PAD_SQUARE)) stopRequested = true;
@@ -680,8 +739,9 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
              (unsigned long)pickOutRate(hudRate));
   else if (hudRate)
     snprintf(rate, sizeof(rate), "%luHz", (unsigned long)hudRate);
-  snprintf(h.l2, sizeof(h.l2), "%s  BL%3d%%  %-5s  %-8s  %s", vol, brightShown(), speed,
-           modes[playMode], rate);
+  static const char *const pics[] = {"STD", "SOFT", "VIVID"};
+  snprintf(h.l2, sizeof(h.l2), "%s BL%3d%% %-5s %-8s %-5s %s", vol, brightShown(), speed,
+           modes[playMode], videoActive ? pics[picMode] : "", rate);
   if (durMs && posMs > durMs) posMs = durMs;
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
@@ -1201,6 +1261,7 @@ static void startRequests() {
   skipDelta = 0;
   seekDeltaMs = 0;
   hudUntil = millis() + HUD_MS;
+  picAsked = videoActive = false;
 }
 
 static PlayResult requested(bool finished) {
@@ -1223,6 +1284,7 @@ static bool decode(const Frame &f, int target, Shot &s) {
   s.fb = target;
   s.w = info.width;
   s.h = info.height;
+  if (picMode != PIC_STD) applyPicLut(fb[target], (size_t)info.width * info.height);
   s.x = (gfx->width() - s.w) / 2;
   s.y = (gfx->height() - s.h) / 2;
   return true;
@@ -1288,6 +1350,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   const uint32_t durMs = (uint32_t)((uint64_t)avi.totalFrames * avi.usPerFrame / 1000);
   const char *src = sourceOf(path);
   startRequests();
+  videoActive = true;
   gfx->fillScreen(C_BLACK);
 
   const uint64_t key = resumeKey(path, fileSizeOf(path));
@@ -1304,6 +1367,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
 
   bool fresh = true, needFrame = true, finished = false;
   Hud lastHud = {};
+  uint8_t shownPic = picMode;
 
   while (!stopRequested && !skipDelta) {
     playbackKeys(pollInput());
@@ -1311,14 +1375,18 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     if (stopRequested || skipDelta) break;
 
     const bool wantHud = hudWanted();
-    if (seekDeltaMs) {
+    // a new picture mode while paused: decode the frame on screen again
+    const bool repaint = paused && !needFrame && picMode != shownPic;
+    shownPic = picMode;
+    if (seekDeltaMs || repaint) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
+      if (seekDeltaMs && durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
       seekDeltaMs = 0;
-      if (durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
       if (target < 0) target = 0;
       stopPipeline();
       displayWaitIdle();
-      uint32_t frame = (uint32_t)(target * 1000 / avi.usPerFrame);
+      uint32_t frame = (uint32_t)((target * 1000 + (repaint ? avi.usPerFrame - 1 : 0)) /
+                                  avi.usPerFrame);
       if (!avi.seekFrame(frame)) { avi.seekFrame(0); frame = 0; }
       avi.index = frame;
       posMs = (uint32_t)((uint64_t)frame * avi.usPerFrame / 1000);
@@ -2279,22 +2347,39 @@ static bool loadJpegFull(ByteSrc &src, const char **err) {
 // row, so the file and the raw image are never held in memory. Transparent
 // parts are shown on white.
 #if HAS_TINFL
-static void pngRow(PngState &p) {
+static void __attribute__((optimize("O2"))) pngRow(PngState &p) {
   uint8_t *c = p.cur + 1;
   const uint8_t *u = p.prev + 1;
-  const int filter = p.cur[0], bpp = p.bpp;
-  for (uint32_t i = 0; i < p.rowBytes; i++) {
-    const int a = i >= (uint32_t)bpp ? c[i - bpp] : 0, b = u[i];
-    const int d = i >= (uint32_t)bpp ? u[i - bpp] : 0;
-    if (filter == 1) c[i] += a;
-    else if (filter == 2) c[i] += b;
-    else if (filter == 3) c[i] += (a + b) >> 1;
-    else if (filter == 4) {
-      const int pa = abs(b - d), pb = abs(a - d), pc = abs(a + b - 2 * d);
-      c[i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : d;
-    }
+  const uint32_t n = p.rowBytes, bpp = p.bpp;
+  switch (p.cur[0]) {                // one loop per filter, no tests per byte
+    case 1:
+      for (uint32_t i = bpp; i < n; i++) c[i] += c[i - bpp];
+      break;
+    case 2:
+      for (uint32_t i = 0; i < n; i++) c[i] += u[i];
+      break;
+    case 3:
+      for (uint32_t i = 0; i < bpp && i < n; i++) c[i] += u[i] >> 1;
+      for (uint32_t i = bpp; i < n; i++) c[i] += (c[i - bpp] + u[i]) >> 1;
+      break;
+    case 4:
+      for (uint32_t i = 0; i < bpp && i < n; i++) c[i] += u[i];
+      for (uint32_t i = bpp; i < n; i++) {
+        const int a = c[i - bpp], b = u[i], d = u[i - bpp];
+        const int pa = abs(b - d), pb = abs(a - d), pc = abs(a + b - 2 * d);
+        c[i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : d;
+      }
+      break;
   }
-  if (p.y % p.f == 0 && p.y / p.f < p.oh) {
+  if (p.y % p.f == 0 && p.y / p.f < p.oh && p.f == 1 && p.depth == 8 &&
+      (p.ctype == 2 || p.ctype == 0)) {              // opaque RGB or grey, full size
+    uint16_t *o = imgBuf + (size_t)p.y * p.ow;
+    const uint8_t *s = c;
+    if (p.ctype == 2)
+      for (uint32_t x = 0; x < p.ow; x++, s += 3) o[x] = dither565(s[0], s[1], s[2], x, p.y);
+    else
+      for (uint32_t x = 0; x < p.ow; x++) o[x] = dither565(s[x], s[x], s[x], x, p.y);
+  } else if (p.y % p.f == 0 && p.y / p.f < p.oh) {
     const uint32_t oy = p.y / p.f;
     uint16_t *o = imgBuf + (size_t)oy * p.ow;
     const int step = p.depth == 16 ? 2 : 1;
@@ -3778,7 +3863,7 @@ static int dragAnchor = 0, dragLast = 0;
 // changed, from the idle browser or on the way to the boot menu.
 static uint32_t prefsPack() {
   return (uint32_t)volumePct | ((uint32_t)backlight << 8) | ((uint32_t)sortKey << 16) |
-         ((uint32_t)sortDesc << 18);
+         ((uint32_t)sortDesc << 18) | ((uint32_t)picMode << 19);
 }
 
 static void savePrefs() {
@@ -3797,9 +3882,11 @@ static void loadPrefs() {
       backlight = light;
       sortKey = (SortKey)key;
       sortDesc = (p >> 18) & 1;
+      picMode = ((p >> 19) & 3) % PIC_MODES;
       ledcWrite(TFT_BL, backlight);
     }
   }
+  buildPicLut();
   prefsSaved = prefsPack();
 }
 
@@ -3917,6 +4004,43 @@ static void resort() {
     if (entries[i].name == keep) sel = i;
 }
 
+// What a name looks like in the list: the glyphs drawn, outer spaces ignored.
+static std::u16string lookOf(const std::string &name) {
+  std::vector<Cell> cells;
+  layoutText(name, 0, cells);
+  std::u16string out;
+  for (const Cell &t : cells) {
+    char16_t ch = t.ar || (t.ch >= 32 && t.ch <= 126) ? t.ch : u'?';
+    if (t.ar) ch |= 0x8000;
+    if (ch != u' ' || !out.empty()) out += ch;
+  }
+  while (!out.empty() && out.back() == u' ') out.pop_back();
+  return out;
+}
+
+// FAT ignores case, so two rows that differ only in case are one path: keep one.
+// Different names that still draw the same get a number.
+static void markTwins() {
+  std::vector<std::u16string> looks;
+  looks.reserve(entries.size());
+  size_t kept = 0;
+  for (size_t i = 0; i < entries.size(); i++) {
+    const std::u16string look = lookOf(entries[i].name);
+    bool same = false;
+    uint8_t twin = 0;
+    for (size_t j = 1; j < kept && !same; j++) {
+      if (!strcasecmp(entries[j].name.c_str(), entries[i].name.c_str())) same = true;
+      else if (looks[j] == look && entries[j].type == entries[i].type && twin < 98) twin++;
+    }
+    if (same) continue;
+    if (kept != i) entries[kept] = entries[i];
+    entries[kept].twin = twin;
+    looks.push_back(look);
+    kept++;
+  }
+  entries.resize(kept);
+}
+
 static bool loadDir(const std::string &dir) {
   DIR *d = opendir(dir.c_str());
   if (!d) return false;
@@ -3938,6 +4062,7 @@ static bool loadDir(const std::string &dir) {
     entries.push_back({n, (uint8_t)(isDir ? E_DIR : E_FILE), 0, 0, false});
   }
   closedir(d);
+  markTwins();
   sortEntries();
   sel = entries.size() > 1 ? 1 : 0;
   return true;
@@ -3945,11 +4070,9 @@ static bool loadDir(const std::string &dir) {
 
 static void composeHeader() {
   const char *src = cwd.empty() ? "ROOT" : cwd.rfind("/sd", 0) == 0 ? "SD" : "USB";
-  std::string path = "/";
-  if (!cwd.empty()) {
-    size_t slash = cwd.find('/', 1);
-    if (slash != std::string::npos) path = cwd.substr(slash);
-  }
+  std::string leaf = "/";            // only the current folder's own name
+  if (!cwd.empty() && cwd.find('/', 1) != std::string::npos)
+    leaf = cwd.substr(cwd.rfind('/') + 1);
   char vol[10], tail[32];
   volumeText(vol, sizeof(vol));
   char sort[8] = "";
@@ -3958,17 +4081,20 @@ static void composeHeader() {
     snprintf(sort, sizeof(sort), "%s%c", keys[sortKey], sortDesc ? 'v' : '^');
   }
   snprintf(tail, sizeof(tail), "%-5s %s BL%3d%%", sort, vol, brightShown());
+  const int tailX = 316 - (int)strlen(tail) * 6;
   const Canvas c = screenCv();
-  cvFill(c, 0, 0, SCR_W, 23, C_NAVY);
-  cvFill(c, 0, 23, SCR_W, 1, 0x3A6D);          // divider
-  cvGlyphs(c, 4, 6, src, C_CYAN);
-  cvUtf8(c, 34, 4, fitText(path, marks.empty() ? 160 : 106, false, -1), C_WHITE, false);
+  cvFill(c, 0, 0, SCR_W, 23, T_BAR);
+  cvFill(c, 0, 23, SCR_W, 1, T_LINE);
+  cvGlyphs(c, 4, 6, src, T_ACC);
+  int room = tailX - 34 - 8;
   if (!marks.empty()) {
     char n[16];
     snprintf(n, sizeof(n), "%u sel", (unsigned)marks.size());
-    cvGlyphs(c, 146, 6, n, C_YELLOW);
+    room -= (int)strlen(n) * 6 + 8;
+    cvGlyphs(c, tailX - 8 - (int)strlen(n) * 6, 6, n, C_YELLOW);
   }
-  cvGlyphs(c, 316 - (int)strlen(tail) * 6, 6, tail, C_WHITE);
+  cvUtf8(c, 34, 4, fitText(leaf, room, false, 8), T_TEXT, false);
+  cvGlyphs(c, tailX, 6, tail, T_MUTED);
 }
 
 static void spaceText(char *out, size_t cap, uint64_t b) {
@@ -3981,12 +4107,12 @@ static void composeDrive(int i) {
   const Canvas c = screenCv();
   const int y = LIST_Y + 4 + i * (DRIVE_H + 6);
   const bool on = i == sel, up = storageMounted((Drive)i);
-  cvFill(c, 2, y, 316, DRIVE_H, on ? C_WHITE : 0x2945);
-  cvFill(c, 4, y + 2, 312, DRIVE_H - 4, on ? C_NAVY : 0x0861);
-  cvUtf8(c, 10, y + 3, entries[i].name, up ? C_WHITE : C_GRAY, true);
+  cvFill(c, 2, y, 316, DRIVE_H, on ? T_ACC : T_LINE);
+  cvFill(c, 3, y + 1, 314, DRIVE_H - 2, on ? T_SEL : T_BAR);
+  cvUtf8(c, 10, y + 3, entries[i].name, up ? T_TEXT : T_MUTED, true);
 
   char line[48] = "not mounted", pctText[12] = "";
-  uint16_t color = i == 0 ? C_GREEN : C_CYAN;
+  uint16_t color = i == 0 ? T_OK : T_ACC;
   int fill = 0;
   if (up) {
     const Space &s = spaceOf((Drive)i);
@@ -4007,8 +4133,8 @@ static void composeDrive(int i) {
     }
   }
   cvGlyphs(c, 310 - (int)strlen(pctText) * 6, y + 7, pctText, color);
-  cvGlyphs(c, 10, y + 22, line, up ? C_WHITE : C_GRAY);
-  cvFill(c, 10, y + 36, 300, 7, 0x39E7);             // free
+  cvGlyphs(c, 10, y + 22, line, up ? T_TEXT : T_MUTED);
+  cvFill(c, 10, y + 36, 300, 7, T_LINE);             // free
   cvFill(c, 10, y + 36, fill, 7, color);             // used
 }
 
@@ -4019,9 +4145,9 @@ static void composeScroll(int y0, int y1) {
   const int first = (sel / ROWS) * ROWS;
   const int a = LIST_Y + first * h / n, b = LIST_Y + min(n, first + ROWS) * h / n;
   const Canvas c = screenCv();
-  cvFill(c, 317, y0, 3, y1 - y0, 0x2945);
+  cvFill(c, 317, y0, 3, y1 - y0, T_BAR);
   const int from = max(a, y0), to = min(max(b, a + 4), y1);
-  if (to > from) cvFill(c, 317, from, 3, to - from, C_CYAN);
+  if (to > from) cvFill(c, 317, from, 3, to - from, T_ACC);
 }
 
 static bool composeRow(int i) {
@@ -4055,28 +4181,33 @@ static bool composeRow(int i) {
       snprintf(badge, sizeof(badge), "p%lu", (unsigned long)r->pageIndex + 1);
     }
   }
+  if (!badge[0] && e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
   const int badgeW = strlen(badge) * 6;
   const int edge = (int)entries.size() > ROWS ? 316 : 320;     // scroll bar
-  label = fitText(label, badgeW ? edge - 8 - badgeW - 12 : edge - 8, true, 0);
+  // the end is kept, so episode numbers and extensions stay readable
+  label = fitText(label, badgeW ? edge - 12 - badgeW - 12 : edge - 12, true, 6);
 
   int y = LIST_Y + row * ROW_H;
-  uint16_t fg = e.type == E_DIR || e.type == E_UP ? C_YELLOW : C_WHITE;
-  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_IMG) fg = C_CYAN;
-  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_TXT) fg = C_PINK;
-  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_CBZ) fg = C_ORANGE;
-  if (e.type == E_FILE && kindOf(e.name.c_str()) == K_NONE) fg = C_GRAY;
-  uint16_t bg = C_BLACK;
-  uint16_t badgeFg = C_GREEN;
-  if (i == sel) { bg = C_WHITE; fg = C_BLACK; badgeFg = C_DKGRN; }
+  uint16_t fg = e.type == E_DIR || e.type == E_UP ? T_DIR : T_TEXT;
+  if (e.type == E_FILE && kind == K_NONE) fg = T_MUTED;
+  if (kind == K_IMG) fg = T_IMG;
+  if (kind == K_TXT) fg = T_TXT;
+  if (kind == K_CBZ) fg = T_CBZ;
+  const bool on = i == sel;
   const bool marked = !marks.empty() && markIndex(cwd + "/" + e.name) >= 0;
-  if (marked) fg = i == sel ? C_DKGRN : C_GREEN;
+  if (marked) fg = T_OK;
   const Canvas c = screenCv();
-  cvFill(c, 0, y, SCR_W, ROW_H, bg);
-  if (marked) cvFill(c, 0, y + 1, 3, ROW_H - 2, fg);
-  cvUtf8(c, 4, y, label, fg, true);
+  cvFill(c, 0, y, SCR_W, ROW_H, T_BG);
+  if (on) {                                        // card with rounded corners
+    cvFill(c, 1, y, edge - 3, ROW_H, T_SEL);
+    for (int k = 0; k < 4; k++)
+      cvFill(c, k & 1 ? edge - 3 : 1, k & 2 ? y + ROW_H - 1 : y, 1, 1, T_BG);
+  }
+  if (on || marked) cvFill(c, 1, y + 2, 3, ROW_H - 4, marked ? T_OK : T_ACC);
+  cvUtf8(c, 8, y, label, fg, true);
   if (badgeW) {                                    // resume position, as a badge
-    cvFill(c, edge - badgeW - 8, y + 2, badgeW + 6, ROW_H - 4, i == sel ? 0xD69A : 0x18E3);
-    cvGlyphs(c, edge - badgeW - 5, y + 3, badge, badgeFg);
+    cvFill(c, edge - badgeW - 10, y + 2, badgeW + 6, ROW_H - 4, on ? T_BG : T_BAR);
+    cvGlyphs(c, edge - badgeW - 7, y + 3, badge, on ? T_OK : T_MUTED);
   }
   composeScroll(y, y + ROW_H);
   return true;
@@ -4086,7 +4217,8 @@ static bool composeRow(int i) {
 // Right: what is on the clipboard and the cursor position.
 static void composeFooter() {
   const Canvas c = screenCv();
-  cvFill(c, 0, LIST_Y + ROWS * ROW_H, SCR_W, SCR_H - LIST_Y - ROWS * ROW_H, C_BLACK);
+  cvFill(c, 0, LIST_Y + ROWS * ROW_H, SCR_W, SCR_H - LIST_Y - ROWS * ROW_H, T_BG);
+  cvFill(c, 0, LIST_Y + ROWS * ROW_H, SCR_W, 1, T_LINE);
   char right[40] = "";
   int used = 0;
   if (!clip.paths.empty())
@@ -4108,18 +4240,18 @@ static void composeFooter() {
   }
 
   std::string text = cwd.empty() ? "X open   L2/R2 light   F10 boot menu" : "L3 mark  START menu";
-  uint16_t color = C_GRAY;
+  uint16_t color = T_MUTED;
   if (footNote) {
     text = footNote;
     color = C_YELLOW;
   } else if (!cwd.empty() && sel > 0 && sel < (int)entries.size() &&
              textW(entries[sel].name, true) > 240) {
     text = entries[sel].name;
-    color = C_WHITE;
+    color = T_TEXT;
   }
   const int room = 306 - (int)strlen(right) * 6;
   cvUtf8(c, 4, 224, fitText(text, room, false, 16), color, false);
-  cvGlyphs(c, 316 - (int)strlen(right) * 6, 226, right, C_GRAY);
+  cvGlyphs(c, 316 - (int)strlen(right) * 6, 226, right, T_MUTED);
 }
 
 static void drawHeader() {
@@ -4140,7 +4272,7 @@ static void drawFooter() {
 
 // The whole browser screen into fb[0], without showing it.
 static void composeBrowser() {
-  cvFill(screenCv(), 0, 0, SCR_W, SCR_H, C_BLACK);
+  cvFill(screenCv(), 0, 0, SCR_W, SCR_H, T_BG);
   composeHeader();
   const int first = (sel / ROWS) * ROWS;
   for (int i = first; i < first + ROWS; i++) composeRow(i);
@@ -4394,11 +4526,17 @@ static int popup(const char *title, const char *note, const char *const *items, 
   const int h = 40 + n * 18 + (all ? 12 : 0), y = (SCR_H - h) / 2;
   const Canvas cv = screenCv();
   composeBrowser();
-  cvFill(cv, 12, y, 296, h, C_CYAN);
-  cvFill(cv, 13, y + 1, 294, h - 2, C_NAVY);
-  cvUtf8(cv, 20, y + 3, fitText(title, 280, true, 0), C_YELLOW, true);
-  cvUtf8(cv, 20, y + 20, fitText(note, 280, false, 8), C_CYAN, false);
-  cvFill(cv, 16, y + 36, 288, 1, 0x3A6D);
+  // Blank whole rows behind the box, so no half letters show beside it.
+  int top = y - 4, bottom = y + h + 4;
+  const int listEnd = LIST_Y + ROWS * ROW_H;
+  top = top < LIST_Y ? 0 : LIST_Y + (top - LIST_Y) / ROW_H * ROW_H;
+  bottom = bottom >= listEnd ? SCR_H : LIST_Y + (bottom - LIST_Y + ROW_H - 1) / ROW_H * ROW_H;
+  cvFill(cv, 0, top, SCR_W, bottom - top, T_BG);
+  cvFill(cv, 12, y, 296, h, T_ACC);
+  cvFill(cv, 13, y + 1, 294, h - 2, T_BAR);
+  cvUtf8(cv, 22, y + 3, fitText(title, 276, true, 0), T_TEXT, true);
+  cvUtf8(cv, 22, y + 20, fitText(note, 276, false, 8), T_ACC, false);
+  cvFill(cv, 18, y + 36, 284, 1, T_LINE);
   int at = 0;
   bool dirty = true, first = true;
   Repeat r = {0, 0};
@@ -4408,13 +4546,14 @@ static int popup(const char *title, const char *note, const char *const *items, 
     if (dirty) {
       for (int i = 0; i < n; i++) {
         const int iy = y + 38 + i * 18;
-        cvFill(cv, 16, iy, 288, 18, i == at ? C_WHITE : C_NAVY);
-        cvUtf8(cv, 22, iy, items[i], i == at ? C_BLACK : C_WHITE, true);
+        cvFill(cv, 18, iy, 284, 18, i == at ? T_SEL : T_BAR);
+        if (i == at) cvFill(cv, 18, iy + 2, 3, 14, T_ACC);
+        cvUtf8(cv, 26, iy, items[i], i == at ? C_WHITE : T_TEXT, true);
       }
       if (all) {
-        cvFill(cv, 16, y + h - 13, 288, 12, C_NAVY);
+        cvFill(cv, 18, y + h - 13, 284, 12, T_BAR);
         cvGlyphs(cv, 20, y + h - 13, *all ? "Triangle: apply to all remaining [X]"
-                                          : "Triangle: apply to all remaining [ ]", C_CYAN);
+                                          : "Triangle: apply to all remaining [ ]", T_MUTED);
       }
       if (first) blit(0, SCR_H);
       else blit(y, h);
