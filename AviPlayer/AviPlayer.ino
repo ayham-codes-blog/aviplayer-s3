@@ -1241,6 +1241,44 @@ static void displayWaitIdle() {
 }
 
 // ------------------------------------------------------------------ reader
+static AviMp3 aviMp3;                // used by the reader task only, while it runs
+
+// Internal RAM when there is room to spare (faster), else PSRAM.
+static Mp3Dec *mp3Alloc() {
+  Mp3Dec *d = nullptr;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > sizeof(Mp3Dec) + 96 * 1024)
+    d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!d) d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_SPIRAM);
+  return d;
+}
+
+static void aviMp3Free() {
+  heap_caps_free(aviMp3.dec);
+  aviMp3.dec = nullptr;
+}
+
+// Reader task: queue audio, waiting for room. false = the file is closing.
+static bool audioPush(const uint8_t *p, size_t n) {
+  size_t sent = 0;
+  while (!abortFile && sent < n)
+    sent += xStreamBufferSend(audioSB, p + sent, n - sent, pdMS_TO_TICKS(20));
+  return !abortFile;
+}
+
+// Sample rate of the first MP3 frame; 0 = none found. Leaves the file rewound.
+static int aviMp3Probe() {
+  uint32_t size;
+  AviStream::Type t;
+  int rate = 0, tries = 0;
+  while (!rate && tries < 16 && (t = avi.next(size)) != AviStream::END)
+    if (t == AviStream::AUDIO) {
+      tries++;
+      rate = AviMp3::findRate(aviMp3.buf, avi.read(aviMp3.buf, sizeof(aviMp3.buf)));
+    }
+  avi.seekFrame(0);
+  return rate;
+}
+
 static void readerTask(void *) {
   uint32_t size;
   AviStream::Type type;
@@ -1315,44 +1353,6 @@ static bool decode(const Frame &f, int target, Shot &s) {
 }
 
 static bool readerActive = false;
-static AviMp3 aviMp3;                // used by the reader task only, while it runs
-
-// Internal RAM when there is room to spare (faster), else PSRAM.
-static Mp3Dec *mp3Alloc() {
-  Mp3Dec *d = nullptr;
-  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > sizeof(Mp3Dec) + 96 * 1024)
-    d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!d) d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_SPIRAM);
-  return d;
-}
-
-static void aviMp3Free() {
-  heap_caps_free(aviMp3.dec);
-  aviMp3.dec = nullptr;
-}
-
-// Reader task: queue audio, waiting for room. false = the file is closing.
-static bool audioPush(const uint8_t *p, size_t n) {
-  size_t sent = 0;
-  while (!abortFile && sent < n)
-    sent += xStreamBufferSend(audioSB, p + sent, n - sent, pdMS_TO_TICKS(20));
-  return !abortFile;
-}
-
-// Sample rate of the first MP3 frame; 0 = none found. Leaves the file rewound.
-static int aviMp3Probe() {
-  uint32_t size;
-  AviStream::Type t;
-  int rate = 0, tries = 0;
-  while (!rate && tries < 16 && (t = avi.next(size)) != AviStream::END)
-    if (t == AviStream::AUDIO) {
-      tries++;
-      rate = AviMp3::findRate(aviMp3.buf, avi.read(aviMp3.buf, sizeof(aviMp3.buf)));
-    }
-  avi.seekFrame(0);
-  return rate;
-}
-
 static void startPipeline(struct MediaClock &clock) {
   xQueueReset(freeQ);
   xQueueReset(readyQ);
