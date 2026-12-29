@@ -83,6 +83,8 @@
 #define MAX_ENTRIES   500
 #define VOL_MAX       200
 #define VOL_DEFAULT   120
+#define VOL_STEP      5
+#define AB_MIN_MS     500            // shortest A-B loop
 #define IMG_MAX_W      1600
 #define IMG_MAX_H      1200
 #define IMG_MAX_PIXELS ((uint32_t)IMG_MAX_W * IMG_MAX_H)   // 3.84 MB of RGB565
@@ -164,6 +166,8 @@ struct Hud {
   char l2[54];                       // top strip, line 2: volume, brightness, ...
   char t1[54];                       // bottom strip: elapsed, remaining, total
   uint16_t fill;                     // progress, 0..312
+  bool scrub;                        // bottom strip is the seek bar
+  uint16_t mark;                     // seek target, 0..312
 };
 struct Shot {
   int fb;                            // -1 = redraw the HUD text only
@@ -293,7 +297,7 @@ static volatile uint32_t curRate = OUT_RATE;    // I2S clock right now
 static volatile uint32_t wantRate = OUT_RATE;   // I2S clock the next file needs
 static volatile int audioCh = 1;
 static volatile int volumePct = VOL_DEFAULT;    // 0..200
-static volatile int speedPct = 100;        // 100, 125, 150
+static volatile int speedPct = 100;        // 50, 75, 100, 125, 150
 static volatile bool muted = false;
 static int backlight = 208;                // 16..255
 // Video picture mode: per-channel tone tables applied to decoded frames.
@@ -312,6 +316,13 @@ static int skipDelta;
 static int32_t seekDeltaMs;
 static uint32_t hudUntil;
 static bool hudPersist = false;            // L3 toggles the overlay
+// seek bar and A-B loop, reset for every file
+static bool scrubAsked = false;            // G key or Select+Left/Right
+static bool scrubOn = false;
+static uint32_t scrubMs = 0;               // target shown on the bar
+static int32_t scrubTo = -1;               // one absolute seek, -1 = none
+static uint8_t abKey = 0;                  // '[', ']' or '\\' from the keyboard
+static int32_t loopA = -1, loopB = -1;     // ms, -1 = not set
 
 static i2s_chan_handle_t tx;
 
@@ -600,6 +611,13 @@ static uint16_t pollInput() {
   if (!typing && kbKey == K2_CHAR &&
       (!strcmp(kbText, "v") || !strcmp(kbText, "V") || !strcmp(kbText, "ر")))
     picAsked = true;
+  if (!typing && kbKey == K2_CHAR) {   // players only; same keys in Arabic layout
+    const char *t = kbText;
+    if (!strcmp(t, "g") || !strcmp(t, "G") || !strcmp(t, "ل") || !strcmp(t, "لأ")) scrubAsked = true;
+    else if (!strcmp(t, "[") || !strcmp(t, "{") || !strcmp(t, "ج")) abKey = '[';
+    else if (!strcmp(t, "]") || !strcmp(t, "}") || !strcmp(t, "د")) abKey = ']';
+    else if (!strcmp(t, "\\") || !strcmp(t, "|")) abKey = '\\';
+  }
   if (ps2MenuAsked) {                // Ctrl+Alt+Esc or F10
     ps2MenuAsked = false;
     backToMenu();
@@ -625,6 +643,7 @@ static uint16_t pollInput() {
   if (pressed & PAD_SELECT) selectClean = true;
   if ((held & PAD_SELECT) && (held & ~PAD_SELECT)) selectClean = false;
   if ((pressed & PAD_TRIANGLE) && (held & PAD_SELECT)) picAsked = true;
+  if ((pressed & (PAD_LEFT | PAD_RIGHT)) && (held & PAD_SELECT)) scrubAsked = true;
   if (held & PAD_SELECT) return tap;
   pressed &= ~PAD_SELECT;
   if ((released & PAD_SELECT) && selectClean) pressed |= PAD_SELECT;
@@ -697,14 +716,58 @@ static void playbackKeys(uint16_t k) {
   if (k & (PAD_CROSS | PAD_START)) { paused = !paused; audioPaused = paused; flash = true; }
   if (k & PAD_RIGHT) { seekDeltaMs += 10000; flash = true; }
   if (k & PAD_LEFT)  { seekDeltaMs -= 10000; flash = true; }
-  if (k & PAD_UP)   { muted = false; volumePct = min(VOL_MAX, volumePct + 10); flash = true; }
-  if (k & PAD_DOWN) { muted = false; volumePct = max(0, volumePct - 10); flash = true; }
+  if (k & PAD_UP)   { muted = false; volumePct = min(VOL_MAX, volumePct + VOL_STEP); flash = true; }
+  if (k & PAD_DOWN) { muted = false; volumePct = max(0, volumePct - VOL_STEP); flash = true; }
   if (k & PAD_SELECT) { muted = !muted; flash = true; }
   if (k & (PAD_R2 | PAD_L2)) { adjustBrightness(k); flash = true; }
   if (k & PAD_TRIANGLE) { playMode = playMode == MODE_ONCE ? MODE_REPEAT : MODE_ONCE; flash = true; }
-  if (k & PAD_R3) { speedPct = speedPct >= 150 ? 100 : speedPct + 25; flash = true; }
+  if (k & PAD_R3) { speedPct = speedPct >= 150 ? 50 : speedPct + 25; flash = true; }
   if (k & PAD_L3) { hudPersist = !hudPersist; hudUntil = millis(); }
   if (flash && !hudPersist) hudUntil = millis() + HUD_MS;
+}
+
+// A-B loop and seek bar. Call before playbackKeys(): while the bar is open it
+// takes its own buttons out of `k`. A seek to be done is left in scrubTo.
+static void transportKeys(uint16_t &k, uint32_t posMs, uint32_t durMs) {
+  static Repeat fine = {0, 0};
+  const uint8_t ab = abKey;
+  abKey = 0;
+  if (ab == '[') {
+    loopA = posMs;
+    loopB = -1;
+  } else if (ab == ']') {
+    if (loopB >= 0) loopA = loopB = -1;
+    else if (loopA >= 0 && posMs >= (uint32_t)loopA + AB_MIN_MS) loopB = posMs;
+  } else if (ab == '\\') {
+    loopA = loopB = -1;
+  }
+  if (ab && !hudPersist) hudUntil = millis() + HUD_MS;
+  if (loopB >= 0 && !paused && posMs >= (uint32_t)loopB) scrubTo = loopA;
+
+  if (scrubAsked) {
+    scrubAsked = false;
+    if (!scrubOn && durMs) {
+      scrubOn = true;
+      scrubMs = posMs < durMs ? posMs : durMs;
+      fine = {heldHorizontal(64), millis() + 500};   // the opening press does not move
+    }
+  }
+  if (!scrubOn) return;
+  // fine: 1% of the file, kept within 1..5 s; coarse: 10%
+  const uint32_t step = constrain(durMs / 100, (uint32_t)1000, (uint32_t)5000);
+  int64_t t = scrubMs;
+  t += (int64_t)repeatStep(fine, heldHorizontal(64), 400, 100) * step;
+  if (k & PAD_R1) t += durMs / 10;
+  if (k & PAD_L1) t -= durMs / 10;
+  scrubMs = t < 0 ? 0 : t > durMs ? durMs : (uint32_t)t;
+  if (k & PAD_CROSS) {
+    scrubTo = scrubMs;
+    scrubOn = false;
+  } else if (k & (PAD_CIRCLE | PAD_SQUARE)) {
+    scrubOn = false;
+  }
+  if (!scrubOn && !hudPersist) hudUntil = millis() + HUD_MS;
+  k &= ~(PAD_LEFT | PAD_RIGHT | PAD_L1 | PAD_R1 | PAD_CROSS | PAD_START | PAD_CIRCLE | PAD_SQUARE);
 }
 
 // ------------------------------------------------------------------ screen
@@ -745,10 +808,23 @@ static std::string fitText(const std::string &s, int maxW, bool big, int tail);
 static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
                    const char *src) {
   Hud h = {};
+  if (scrubOn && durMs) {            // seek bar replaces the overlay
+    char now[12], to[12], end[12];
+    if (posMs > durMs) posMs = durMs;
+    clockText(now, sizeof(now), posMs);
+    clockText(to, sizeof(to), scrubMs);
+    clockText(end, sizeof(end), durMs);
+    h.on = h.scrub = true;
+    snprintf(h.t1, sizeof(h.t1), "SEEK %s / %s   now %s", to, end, now);
+    h.fill = (uint16_t)((uint64_t)posMs * 312 / durMs);
+    h.mark = (uint16_t)((uint64_t)scrubMs * 312 / durMs);
+    return h;
+  }
   h.on = on;
   if (!on) return h;
   static const char *const modes[] = {"ONCE", "REPEAT 1"};
-  const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x" : "1.0x";
+  const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x"
+                    : speedPct == 75 ? "0.75x" : speedPct == 50 ? "0.5x" : "1.0x";
   char vol[10], a[12], b[12], r[12];
   volumeText(vol, sizeof(vol));
   static std::string nameFor, nameShown;   // laid out once per file, not per frame
@@ -771,13 +847,14 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   clockText(a, sizeof(a), posMs);
   clockText(b, sizeof(b), durMs);
   clockText(r, sizeof(r), durMs > posMs ? durMs - posMs : 0);
-  snprintf(h.t1, sizeof(h.t1), "%s %s  -%s  / %s", paused ? "||" : "> ", a, r, b);
+  snprintf(h.t1, sizeof(h.t1), "%s %s  -%s  / %s%s", paused ? "||" : "> ", a, r, b,
+           loopB >= 0 ? "  A-B" : loopA >= 0 ? "  A-" : "");
   h.fill = durMs ? (uint16_t)((uint64_t)posMs * 312 / durMs) : 0;
   return h;
 }
 
 static bool sameHud(const Hud &a, const Hud &b) {
-  return a.on == b.on && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
+  return a.on == b.on && a.scrub == b.scrub && a.mark == b.mark && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
          !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
@@ -1000,6 +1077,15 @@ static void cvUtf8(const Canvas &c, int x, int y, const std::string &s, uint16_t
 // Draws whatever part of the playback overlay falls inside the canvas.
 static void hudCompose(const Canvas &c, const Hud &h) {
   const int by = SCR_H - OV_BOT;
+  if (h.scrub) {
+    cvStipple(c, by, SCR_H);
+    cvText(c, 4, by + 2, h.t1);
+    cvFill(c, 4, by + 18, 312, 3, C_GRAY);
+    cvFill(c, 4, by + 18, h.fill, 3, C_GREEN);
+    cvFill(c, 4 + h.fill, by + 16, 2, 7, C_WHITE);    // where playback is
+    cvFill(c, 3 + h.mark, by + 15, 3, 9, C_YELLOW);   // where it would jump to
+    return;
+  }
   cvStipple(c, 0, OV_TOP);
   cvStipple(c, by, SCR_H);
   bool plain = true;
@@ -1091,6 +1177,16 @@ static void audioSetRate(uint32_t hz) {
   else wantRate = curRate;           // keep going at the old rate
 }
 
+// Soft knee for boosted volume: straight up to 32767 - room, then bends and
+// never reaches full scale. Valid for |v| <= 65536 and room <= 8191.
+static inline int32_t softLimit(int32_t v, int32_t room) {
+  const int32_t knee = 32767 - room;
+  const int32_t a = v < 0 ? -v : v;
+  if (a <= knee) return v;
+  const int32_t y = knee + (a - knee) * room / (a - knee + room);
+  return v < 0 ? -y : y;
+}
+
 // Linear-interpolation resampler: handles the file rate and playback speed.
 static void audioTask(void *) {
   static uint8_t in[1024];
@@ -1115,6 +1211,8 @@ static void audioTask(void *) {
       const uint32_t step =
           (uint32_t)((uint64_t)audioRate * speedPct * 65536 / 100 / curRate);
       const int vol = muted ? 0 : volumePct;
+      // the knee comes in gradually: none at 100%, full (-2.5 dBFS) from 150%
+      const int32_t room = vol <= 100 ? 0 : vol >= 150 ? 8191 : (vol - 100) * 8191 / 50;
       bool dry = false;
       while (n < OUT_FRAMES && !dry) {
         while (phase >= 0x10000) {
@@ -1134,9 +1232,8 @@ static void audioTask(void *) {
         }
         if (dry) break;
         int32_t v = s0 + (((s1 - s0) * (int32_t)(phase >> 1)) >> 15);
-        v = (v * vol) / 100;           // plain linear gain, clamp only
-        if (v > 32767) v = 32767;
-        else if (v < -32768) v = -32768;
+        v = (v * vol) / 100;           // in range by itself up to 100%
+        if (room) v = softLimit(v, room);
         out[2 * n] = out[2 * n + 1] = (int16_t)v;       // same in L and R
         n++;
         phase += step;
@@ -1324,6 +1421,9 @@ static void startRequests() {
   seekDeltaMs = 0;
   hudUntil = millis() + HUD_MS;
   picAsked = videoActive = false;
+  scrubAsked = scrubOn = false;
+  scrubTo = loopA = loopB = -1;
+  abKey = 0;
 }
 
 static PlayResult requested(bool finished) {
@@ -1446,9 +1546,16 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   bool fresh = true, needFrame = true, finished = false;
   Hud lastHud = {};
   uint8_t shownPic = picMode;
+  // frame step while paused
+  uint32_t shown = 0;                  // index of the frame on screen
+  uint32_t stepFrom = 0, stepAt = 0;   // frame stepped from / last one asked for
+  int32_t stepTo = -1;                 // frame to seek to, -1 = none
+  int stepDir = 0;                     // non-zero until the stepped frame shows
 
   while (!stopRequested && !skipDelta) {
-    playbackKeys(pollInput());
+    uint16_t k = pollInput();
+    transportKeys(k, posMs, durMs);
+    playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
     if (stopRequested || skipDelta) break;
 
@@ -1456,16 +1563,39 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     // a new picture mode while paused: decode the frame on screen again
     const bool repaint = paused && !needFrame && picMode != shownPic;
     shownPic = picMode;
-    if (seekDeltaMs || repaint) {
+    const bool jumped = scrubTo >= 0;  // seek bar or A-B loop
+    if (jumped) {
+      seekDeltaMs = scrubTo - (int32_t)posMs;
+      scrubTo = -1;
+      stepTo = -1;
+      stepDir = 0;
+    } else if (paused && seekDeltaMs) {   // Left / Right: one frame
+      const int dir = seekDeltaMs > 0 ? 1 : -1;
+      seekDeltaMs = 0;
+      if (!needFrame && (dir < 0 ? shown > 0 : !avi.totalFrames || shown + 1 < avi.totalFrames)) {
+        stepDir = dir;
+        stepFrom = shown;
+        stepTo = (int32_t)shown + dir;
+      }
+    }
+    if (stepTo >= 0 || seekDeltaMs || repaint) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
       if (seekDeltaMs && durMs && target > (int64_t)durMs - 1000) target = (int64_t)durMs - 1000;
       seekDeltaMs = 0;
       if (target < 0) target = 0;
       stopPipeline();
       displayWaitIdle();
-      uint32_t frame = (uint32_t)((target * 1000 + (repaint ? avi.usPerFrame - 1 : 0)) /
+      uint32_t frame = (uint32_t)((target * 1000 + (repaint || jumped ? avi.usPerFrame - 1 : 0)) /
                                   avi.usPerFrame);
-      if (!avi.seekFrame(frame)) { avi.seekFrame(0); frame = 0; }
+      if (stepTo >= 0) {
+        frame = stepAt = stepTo;
+        stepTo = -1;
+      }
+      if (!avi.seekFrame(frame)) {
+        frame = stepDir ? shown : 0;
+        stepDir = 0;
+        if (!avi.seekFrame(frame)) { avi.seekFrame(0); frame = 0; }
+      }
       avi.index = frame;
       posMs = (uint32_t)((uint64_t)frame * avi.usPerFrame / 1000);
       startPipeline(clock);
@@ -1490,7 +1620,23 @@ static PlayResult playAvi(const std::string &path, const char *name) {
 
     Frame f;
     if (xQueueReceive(readyQ, &f, pdMS_TO_TICKS(15)) != pdTRUE) continue;
-    if (f.slot < 0) { readerActive = false; finished = true; break; }
+    if (f.slot < 0) {
+      readerActive = false;
+      if (stepDir) {                   // nothing to show there: go back
+        stepTo = stepFrom;
+        stepDir = 0;
+        continue;
+      }
+      if (loopB >= 0 && !paused) { scrubTo = loopA; continue; }   // B at the very end
+      finished = true;
+      break;
+    }
+    // stepping back landed on empty chunks and ran forward again: go further
+    if (stepDir < 0 && f.index >= stepFrom && stepAt > 0) {
+      xQueueSend(freeQ, &f.slot, 0);
+      stepTo = stepAt - 1;
+      continue;
+    }
     int64_t due = (int64_t)f.index * avi.usPerFrame;
 
     // too late and another frame is waiting: skip to catch up
@@ -1508,20 +1654,22 @@ static PlayResult playAvi(const std::string &path, const char *name) {
 
     uint32_t waitStart = millis();
     while (!needFrame && clock.now() < due &&
-           millis() - waitStart < 500 + avi.usPerFrame / 1000)
+           millis() - waitStart < 500 + avi.usPerFrame / (10 * speedPct))
       vTaskDelay(1);
     posMs = (uint32_t)(due / 1000);
     live.a = posMs;
     s.hud = makeHud(name, posMs, durMs, wantHud, src);
     s.fresh = fresh;
     fresh = needFrame = false;
+    shown = f.index;
+    stepDir = 0;
     lastHud = s.hud;
     show(s);
   }
 
   if (finished && !stopRequested && !skipDelta && avi.hasAudio && !paused) {
     uint32_t t = millis();             // let the tail of the audio play
-    while (!(xStreamBufferIsEmpty(audioSB) && audioStarved) && millis() - t < 3000) delay(5);
+    while (!(xStreamBufferIsEmpty(audioSB) && audioStarved) && millis() - t < 300000U / speedPct) delay(5);
     delay(80);
   }
   stopPipeline();
@@ -1613,9 +1761,15 @@ static PlayResult playWav(const std::string &path, const char *name) {
     posMs = (uint32_t)((uint64_t)from * 1000 / bytesPerSec +
                        (uint64_t)audioConsumed * 1000 / info.rate);
     live.a = posMs;
-    playbackKeys(pollInput());
+    uint16_t k = pollInput();
+    transportKeys(k, posMs, durMs);
+    playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
     if (stopRequested || skipDelta) break;
+    if (scrubTo >= 0) {                // seek bar or A-B loop
+      seekDeltaMs = scrubTo - (int32_t)posMs;
+      scrubTo = -1;
+    }
     if (seekDeltaMs) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
       seekDeltaMs = 0;
@@ -1648,7 +1802,11 @@ static PlayResult playWav(const std::string &path, const char *name) {
     } else {
       if (offset >= info.dataBytes && !paused && xStreamBufferIsEmpty(audioSB) && audioStarved) {
         if (!emptyAt) emptyAt = millis() | 1;
-        else if (millis() - emptyAt > 80) finished = true;
+        else if (millis() - emptyAt > 80) {
+          if (loopB >= 0) scrubTo = loopA;     // B at the very end
+          else finished = true;
+          emptyAt = 0;
+        }
       }
       delay(5);
     }
@@ -1889,9 +2047,14 @@ static PlayResult playMp3(const std::string &path, const char *name) {
     live.b = posMs > durMs ? posMs + 6000 : durMs;   // estimated length too short
     uint16_t k = pollInput();
     if (k & PAD_L3) { overlay = !overlay; k &= ~PAD_L3; }
+    transportKeys(k, posMs, durMs);
     playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
     if (stopRequested || skipDelta) break;
+    if (scrubTo >= 0) {                // seek bar or A-B loop
+      seekDeltaMs = scrubTo - (int32_t)posMs;
+      scrubTo = -1;
+    }
     if (seekDeltaMs) {
       int64_t target = (int64_t)posMs + seekDeltaMs;
       seekDeltaMs = 0;
@@ -1950,7 +2113,11 @@ static PlayResult playMp3(const std::string &path, const char *name) {
     } else {
       if (!paused && xStreamBufferIsEmpty(audioSB) && audioStarved) {
         if (!emptyAt) emptyAt = millis() | 1;
-        else if (millis() - emptyAt > 80) finished = true;
+        else if (millis() - emptyAt > 80) {
+          if (loopB >= 0) scrubTo = loopA;     // B at the very end
+          else finished = true;
+          emptyAt = 0;
+        }
       }
       delay(5);
     }
@@ -4939,7 +5106,7 @@ static void loadPrefs() {
   if (ringStored && nvs_get_u32(ringNvs, "prefs", &p) == ESP_OK) {
     const int vol = p & 255, light = (p >> 8) & 255, key = (p >> 16) & 3;
     if (vol <= VOL_MAX && light >= 16 && key <= S_TYPE) {
-      volumePct = vol;
+      volumePct = (vol + VOL_STEP / 2) / VOL_STEP * VOL_STEP;   // old values: nearest step
       backlight = light;
       sortKey = (SortKey)key;
       sortDesc = (p >> 18) & 1;
