@@ -96,6 +96,10 @@
 #define HTML_MAX       (3UL * 1024 * 1024)     // stripped book text kept in PSRAM
 #define HTML_HEADING   0x01                    // marks an <h1>..<h3> line
 #define HTML_CHAPTER   0x02                    // start of an EPUB spine item
+#define HTML_IMAGE     0x03                    // EPUB picture line: marker + index
+#define THUMB_W        280                     // inline EPUB pictures
+#define THUMB_H        168
+#define THUMB_SLOTS    12                      // at most 1.1 MB of PSRAM
 #define EPUB_ITEM_MAX  (2UL * 1024 * 1024)     // largest chapter / OPF inflated
 #define EPUB_FILES_MAX 4000
 #define CBZ_MAX_PAGES  1000
@@ -226,11 +230,20 @@ struct HtmlStrip {
   const char *raw;                   // element whose content is skipped
   bool space, glue, pre;
   // EPUB only: all false / unused for plain .html files
-  bool epub, chapter, capture;
-  uint8_t srcLen;
-  char src[64], tail[5];             // <img src>: file name, last 5 characters
+  bool epub, chapter;
+  uint8_t svg;                       // inside <svg>: its text is not shown
+  uint16_t attrLen;
+  char attr[600];                    // attributes of the <img> / <image> tag
 };
-struct EpubBook { std::vector<ZipPage> files; std::vector<int> spine; };
+struct EpubImage { int file; std::string alt; uint16_t w, h; bool bad; };
+struct EpubBook {
+  std::vector<ZipPage> files;
+  std::vector<int> spine;
+  std::vector<EpubImage> images;     // in reading order, as they are met
+  std::string base;                  // folder of the chapter being stripped
+};
+struct Thumb { int image; uint16_t *px; uint32_t used; };
+struct Pic { uint16_t *px; int w, h, fullW, fullH; };       // a decoded picture
 struct SpaceMem { uint64_t total, freeBytes; };     // ROOT bars, kept in NVS
 struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
@@ -1975,6 +1988,30 @@ static inline uint16_t dither565(uint32_t r, uint32_t g, uint32_t b, int x, int 
   return (div255(r * 31 + t) << 11) | (div255(g * 63 + t) << 5) | div255(b * 31 + t);
 }
 
+// ---------------------------------------------------------- decode context
+// The decoders write imgBuf / imgW / picInfo / ioBuf. They run either on the
+// loop task or, for the next comic page, on a prefetch task - never both: every
+// foreground decode first joins or drops the prefetch.
+static volatile bool decodeBackground;   // the prefetch task owns the decoders
+static volatile bool aheadCancel;
+static bool jxReduced;                   // PSRAM forced a smaller JPEG scale
+static uint16_t keptKeys;                // presses seen while decoding
+
+static bool decodeCancelled() {
+  if (decodeBackground) return aheadCancel;      // no input on that task
+  const uint16_t k = pollInput();
+  keptKeys |= k;
+  return k & (PAD_CIRCLE | PAD_SQUARE);
+}
+
+// Hands the decoded picture over; imgBuf is free for the next decode.
+static Pic picTake() {
+  const Pic p = {imgBuf, imgW, imgH, imgFullW, imgFullH};
+  imgBuf = nullptr;
+  return p;
+}
+static Pic shown;                        // what the zoom viewer draws
+
 // ------------------------------------------------------- picture header probe
 static PicInfo picInfo;              // the picture being opened
 
@@ -2302,7 +2339,7 @@ static void jxBlock(JxDec &j, JxComp &c, int16_t *co, uint64_t *nz, int ss, int 
 static void jxAlive(JxDec &j) {
   if (millis() - j.polled > 50) {
     j.polled = millis();
-    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) j.cancel = true;
+    if (decodeCancelled()) j.cancel = true;
     vTaskDelay(1);
   }
 }
@@ -2583,6 +2620,10 @@ static bool jxRun(JxDec &j, const char **err) {
     if (rows && (j.mcuy + rows - 1) / rows <= 4) break;
   }
   if (j.shift == 4) { *err = "Too large for PSRAM"; return false; }
+  int fit = 0;                       // the scale the size limits alone ask for
+  while (fit < 3 && ((j.w * (8 >> fit) + 7) / 8 > IMG_MAX_W || (j.h * (8 >> fit) + 7) / 8 > IMG_MAX_H))
+    fit++;
+  if (j.shift > fit) jxReduced = true;
   rows = min(rows, j.mcuy);
 
   *err = "Out of PSRAM";
@@ -2600,6 +2641,11 @@ static bool jxRun(JxDec &j, const char **err) {
     for (int u = 0; u < j.N; u++)
       j.idct[x][u] = (u ? 0.5f : 0.35355339f) * cosf((2 * x + 1) * u * 3.14159265f / (2 * j.N));
 
+  const uint32_t w0 = j.w, h0 = j.h;
+  const int n0 = j.ncomp;
+  const bool prog0 = j.progressive;
+  uint8_t samp0[4] = {};
+  for (int i = 0; i < n0; i++) samp0[i] = (j.comp[i].h << 4) | j.comp[i].v;
   uint8_t *nz = nzBytes ? (uint8_t *)heap_caps_malloc(nzBytes, MALLOC_CAP_SPIRAM) : nullptr;
   uint8_t *coef = (uint8_t *)heap_caps_malloc((size_t)rows * rowBytes, MALLOC_CAP_SPIRAM);
   uint16_t *xmap = (uint16_t *)heap_caps_malloc((size_t)ow * j.ncomp * 2, MALLOC_CAP_SPIRAM);
@@ -2634,6 +2680,11 @@ static bool jxRun(JxDec &j, const char **err) {
           if (ok) scans++;
         } else {
           ok = jxSegment(j, m);
+          if (ok && m >= 0xC0 && m <= 0xC2 && m != 0xC4) {
+            ok = j.w == w0 && j.h == h0 && j.ncomp == n0 && j.progressive == prog0;
+            for (int i = 0; ok && i < n0; i++) ok = samp0[i] == ((j.comp[i].h << 4) | j.comp[i].v);
+            if (!ok) scans = 0;          // never draw a frame that changed shape
+          }
         }
       }
       // A file cut short still shows what arrived.
@@ -2824,7 +2875,7 @@ static bool loadPng(ByteSrc &src, const char **err) {
           }
           if (millis() - polled > 50) {
             polled = millis();
-            if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) { *err = nullptr; stop = true; }
+            if (decodeCancelled()) { *err = nullptr; stop = true; }
             vTaskDelay(1);
           }
         }
@@ -2881,7 +2932,7 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
       if (x < imgW && y < imgH) imgBuf[(size_t)y * imgW + x] = dither565(p[0], p[1], p[2], x, y);
   if (millis() - s->polled > 50) {                       // keep the pad alive
     s->polled = millis();
-    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) s->cancel = true;
+    if (decodeCancelled()) s->cancel = true;
     vTaskDelay(1);
   }
   return s->cancel ? 0 : 1;
@@ -2950,7 +3001,7 @@ static bool loadBmp(ByteSrc &src, const char **err) {
     const uint16_t bpp = rd16(h + 28);
     const uint32_t comp = rd32(h + 30);
     const bool topDown = hh < 0;
-    const uint32_t ah = topDown ? (uint32_t)(-hh) : (uint32_t)hh;
+    const uint32_t ah = topDown ? 0u - (uint32_t)hh : (uint32_t)hh;
     if (dib < 40 || w <= 0 || w > 16384 || ah == 0 || ah > 16384) { *err = "Unsupported BMP"; break; }
     if (!(bpp == 24 || bpp == 32 || bpp == 16) ||
         !(comp == 0 || (comp == 3 && bpp == 16))) { *err = "Need 16/24-bit BMP"; break; }
@@ -3046,15 +3097,15 @@ static void picError(const std::string &title, const char *why) {
 }
 
 static float imgFit() {
-  return fminf(320.0f / imgW, 240.0f / imgH);
+  return fminf(320.0f / shown.w, 240.0f / shown.h);
 }
 
 // Keep the view inside the image; a side that fits the screen is centred.
 static void clampView(ImgView &v) {
   const float S = imgFit() * v.zoom;
   const float hw = 160.0f / S, hh = 120.0f / S;
-  v.cx = imgW <= 2 * hw ? imgW / 2.0f : fminf(fmaxf(v.cx, hw), imgW - hw);
-  v.cy = imgH <= 2 * hh ? imgH / 2.0f : fminf(fmaxf(v.cy, hh), imgH - hh);
+  v.cx = shown.w <= 2 * hw ? shown.w / 2.0f : fminf(fmaxf(v.cx, hw), shown.w - hw);
+  v.cy = shown.h <= 2 * hh ? shown.h / 2.0f : fminf(fmaxf(v.cy, hh), shown.h - hh);
 }
 
 // Source columns or rows [from, to) behind one screen pixel; from < 0 = outside.
@@ -3074,20 +3125,20 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
   const float S = imgFit() * v.zoom, inv = 1.0f / S;
   const float x0 = v.cx - 160.0f * inv, y0 = v.cy - 120.0f * inv;
   static int left[SCR_W], right[SCR_W];
-  for (int sx = 0; sx < SCR_W; sx++) imgSpan(x0 + sx * inv, inv, imgW, left[sx], right[sx]);
+  for (int sx = 0; sx < SCR_W; sx++) imgSpan(x0 + sx * inv, inv, shown.w, left[sx], right[sx]);
   for (int sy = 0; sy < SCR_H; sy++) {
     uint16_t *line = o + sy * SCR_W;
     int top, bottom;
-    imgSpan(y0 + sy * inv, inv, imgH, top, bottom);
+    imgSpan(y0 + sy * inv, inv, shown.h, top, bottom);
     if (top < 0) { memset(line, 0, SCR_W * 2); continue; }
     for (int sx = 0; sx < SCR_W; sx++) {
       const int a = left[sx], b = right[sx];
       if (a < 0) { line[sx] = 0; continue; }
       const uint32_t n = (uint32_t)(b - a) * (bottom - top);
-      if (n == 1) { line[sx] = imgBuf[(size_t)top * imgW + a]; continue; }   // as is
+      if (n == 1) { line[sx] = shown.px[(size_t)top * shown.w + a]; continue; }   // as is
       uint32_t r = 0, g = 0, bl = 0;               // every covered pixel counts
       for (int y = top; y < bottom; y++) {
-        const uint16_t *p = imgBuf + (size_t)y * imgW + a;
+        const uint16_t *p = shown.px + (size_t)y * shown.w + a;
         for (int x = a; x < b; x++, p++) {
           r += *p >> 11;
           g += (*p >> 5) & 63;
@@ -3101,10 +3152,10 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
   if (info) {                                      // composed before the blit
     char size[24], line[54];
     int textX = 4;
-    if (imgW != imgFullW || imgH != imgFullH)
-      snprintf(size, sizeof(size), "%dx%d>%dx%d", imgFullW, imgFullH, imgW, imgH);
+    if (shown.w != shown.fullW || shown.h != shown.fullH)
+      snprintf(size, sizeof(size), "%dx%d>%dx%d", shown.fullW, shown.fullH, shown.w, shown.h);
     else
-      snprintf(size, sizeof(size), "%dx%d", imgW, imgH);
+      snprintf(size, sizeof(size), "%dx%d", shown.w, shown.h);
     if (pages)
       snprintf(line, sizeof(line), "page %d / %d  %s  %dx  %s", page + 1, pages, size, v.zoom, src);
     else
@@ -3174,11 +3225,15 @@ static int zoomStep(int zoom, int dir) {
   return levels[constrain(i + dir, 0, 5)];
 }
 
+static void aheadStart(int page);
+
 // Zoom and pan loop for the decoded picture. pages > 0 means a comic page:
 // R1 / L1 then stop at the first and last page. Frees the picture on return.
 // PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring one.
 static PlayResult imgShow(const std::string &path, const char *name, int page, int pages) {
-  ImgView v = {imgW / 2.0f, imgH / 2.0f, 1};
+  shown = picTake();
+  bool prefetched = false;
+  ImgView v = {shown.w / 2.0f, shown.h / 2.0f, 1};
   bool info = pages ? imgInfo : false, dirty = true, card = false;
   uint32_t lastPan = 0;
   PlayResult result = PLAY_STOP;
@@ -3227,12 +3282,17 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
       clampView(v);
       imgRender(v, info, name, sourceOf(path), page, pages);
       dirty = false;
+      if (pages && !prefetched) {      // the page is up: decode the next one
+        prefetched = true;
+        aheadStart(page + 1);
+      }
     } else {
       delay(5);
     }
   }
   if (pages) imgInfo = info;
-  imgFree();                           // PSRAM is released on every way out
+  heap_caps_free(shown.px);            // PSRAM is released on every way out
+  shown.px = nullptr;
   return result;
 }
 
@@ -3364,7 +3424,7 @@ static bool cbzInflate(ByteSrc &in, uint8_t *out, uint32_t outLen, const char **
       have = min((size_t)IO_BUF_SZ, (size_t)(in.len - in.pos));
       at = 0;
       if (!srcRead(in, ioBuf, have)) { *err = "Read error"; break; }
-      if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) { *err = nullptr; break; }
+      if (decodeCancelled()) { *err = nullptr; break; }
     }
     size_t inLen = have - at, room = outLen - done;
     const tinfl_status s = tinfl_decompress(
@@ -3412,32 +3472,100 @@ static bool cbzLoad(ByteSrc &zip, const ZipPage &p, const char **err) {
   return false;
 }
 
-static void viewComic(const std::string &path, const char *name) {
-  message("Opening comic...");
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  const off_t sz = fd >= 0 ? lseek(fd, 0, SEEK_END) : -1;
-  ByteSrc zip = {fd, nullptr, 0, sz > 0 ? (uint32_t)sz : 0, 0};
-  std::vector<ZipPage> pages;
-  const char *err = "Cannot open file";
-  if (sz <= 0 || !cbzList(zip, pages, &err)) {
-    if (fd >= 0) ::close(fd);
-    message("Cannot read comic", err);
-    waitMs(2500);
-    return;
-  }
-  const uint64_t key = resumeKey(path, fileSizeOf(path));
-  const ResumeEntry *saved = ringFind(key);
-  const int n = pages.size();
-  int page = saved ? (int)min(saved->pageIndex, (uint32_t)(n - 1)) : 0;
-  imgInfo = false;
+// ------------------------------------------------------------ page prefetch
+// Two slots: the page on screen (`shown`) and the next one, decoded on core 0
+// while this one is being read.
+static ByteSrc *aheadZip;
+static const std::vector<ZipPage> *aheadPages;
+static volatile bool aheadBusy;
+static bool aheadOk;
+static int aheadPage = -1;           // page in (or on its way to) the slot
+static Pic aheadPic;
 
+static void aheadTask(void *) {
+  ByteSrc zip = *aheadZip;
+  const char *err = "";
+  jxReduced = false;
+  bool ok = cbzLoad(zip, (*aheadPages)[aheadPage], &err);
+  // never keep a page that came out smaller only because two were in PSRAM
+  if (ok && jxReduced) { imgFree(); ok = false; }
+  aheadPic = picTake();
+  aheadOk = ok;
+  __sync_synchronize();
+  aheadBusy = false;
+  vTaskDelete(nullptr);
+}
+
+static void aheadStart(int page) {
+  if (!aheadPages || page < 0 || page >= (int)aheadPages->size() || aheadBusy || aheadPage >= 0) return;
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < 1536 * 1024) return;
+  aheadPage = page;
+  aheadOk = false;
+  aheadCancel = false;
+  aheadBusy = true;
+  decodeBackground = true;
+  if (xTaskCreatePinnedToCore(aheadTask, "prefetch", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+    aheadBusy = false;
+    decodeBackground = false;
+    aheadPage = -1;
+  }
+}
+
+// Stops the task and empties the slot. Safe to call at any time.
+static void aheadDrop() {
+  aheadCancel = true;
+  while (aheadBusy) { pollInput(); delay(5); }       // boot combo stays live
+  decodeBackground = false;
+  heap_caps_free(aheadPic.px);
+  aheadPic = {};
+  aheadPage = -1;
+}
+
+// Page `page` from the slot into imgBuf. 1 = got it, 0 = decode it now,
+// -1 = cancelled with Circle / Square while waiting.
+static int aheadUse(int page) {
+  if (aheadPage != page) { aheadDrop(); return 0; }
+  if (aheadBusy) message("Loading page...");
+  while (aheadBusy) {
+    if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) { aheadDrop(); return -1; }
+    delay(5);
+  }
+  int got = 0;
+  if (aheadOk) {
+    imgBuf = aheadPic.px;
+    imgW = aheadPic.w;
+    imgH = aheadPic.h;
+    imgFullW = aheadPic.fullW;
+    imgFullH = aheadPic.fullH;
+    aheadPic = {};
+    got = 1;
+  }
+  aheadDrop();
+  return got;
+}
+
+// Pages of a ZIP in the zoom viewer, from `page`. key != 0: a comic, whose page
+// is remembered.
+static void showPages(const std::string &path, const char *name, ByteSrc &zip,
+                      const std::vector<ZipPage> &pages, int page, uint64_t key) {
+  const int n = pages.size();
+  imgInfo = false;
+  aheadZip = &zip;
+  aheadPages = &pages;
   while (!usbLost(path)) {
     char wait[32];
     snprintf(wait, sizeof(wait), "%d / %d", page + 1, n);
-    message("Loading page", wait);
+    const char *err = "";
+    const int ready = aheadUse(page);
+    if (ready < 0) break;
     PlayResult r;
-    if (cbzLoad(zip, pages[page], &err)) {
-      live = {L_CBZ, key, (uint32_t)page, 0, false};    // only pages that were shown
+    bool ok = ready == 1;
+    if (!ok) {
+      message("Loading page", wait);
+      ok = cbzLoad(zip, pages[page], &err);
+    }
+    if (ok) {
+      if (key) live = {L_CBZ, key, (uint32_t)page, 0, false};    // only pages that were shown
       r = imgShow(path, name, page, n);
     } else {
       if (!err) break;                                  // cancelled
@@ -3451,6 +3579,28 @@ static void viewComic(const std::string &path, const char *name) {
     if (r == PLAY_NEXT) page++;
     if (r == PLAY_PREV) page--;
   }
+  aheadDrop();                       // before the caller closes the file
+  aheadPages = nullptr;
+}
+
+static void viewComic(const std::string &path, const char *name) {
+  message("Opening comic...");
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  const off_t sz = fd >= 0 ? lseek(fd, 0, SEEK_END) : -1;
+  ByteSrc zip = {fd, nullptr, 0, sz > 0 ? (uint32_t)sz : 0, 0};
+  std::vector<ZipPage> pages;                // read once, kept while open
+  const char *err = "Cannot open file";
+  if (sz <= 0 || !cbzList(zip, pages, &err)) {
+    if (fd >= 0) ::close(fd);
+    message("Cannot read comic", err);
+    waitMs(2500);
+    return;
+  }
+  const uint64_t key = resumeKey(path, fileSizeOf(path));
+  const ResumeEntry *saved = ringFind(key);
+  const int n = pages.size();
+  const int page = saved ? (int)min(saved->pageIndex, (uint32_t)(n - 1)) : 0;
+  showPages(path, name, zip, pages, page, key);
   saveLive();
   ::close(fd);
 }
@@ -3464,6 +3614,16 @@ static uint16_t txtXl[TXT_XL];       // one line as screen cells, logical order
 static bool txtRtl, txtArabic;       // the line in txtXl: direction, 8x16 font
 static bool txtWrapPref = true, txtWrap = true, txtBars = true;
 static int txtTheme = 0;
+static uint8_t txtSize = 0;          // 0 S, 1 M, 2 L; kept in NVS
+static int txtShownImage = -1;       // first inline picture on screen
+static Thumb thumbs[THUMB_SLOTS];
+static uint32_t thumbClock;
+
+// cell sizes per text size: Latin, then Arabic
+static const uint8_t TXT_W[2][3] = {{6, 9, 12}, {8, 10, 16}};
+static const uint8_t TXT_H[2][3] = {{12, 18, 24}, {16, 20, 32}};
+static const uint8_t TXT_GAP[3] = {2, 3, 4};
+#define TXT_MARGIN 6
 
 // ---------------------------------------------------------------- HTML strip
 enum { H_TEXT, H_OPEN, H_NAME, H_ATTR, H_BANG, H_COMMENT, H_ENTITY, H_RAW };
@@ -3540,40 +3700,50 @@ static void htmlEntity(TextDoc &d, bool semi) {
   if (semi) htmlChar(d, ';');
 }
 
-// EPUB: "[Image: file]" on a line of its own, percent escapes decoded.
+static std::string xmlAttr(const char *a, const char *e, const char *key);
+static std::string epubPath(const std::string &base, const std::string &href);
+static int zipFind(const std::vector<ZipPage> &files, const std::string &name);
+
+// EPUB <img src> or SVG <image href>: a picture line if the file is in the book
+// and can be decoded, else "[Image: file]".
 static void htmlImage(TextDoc &d) {
   HtmlStrip &h = d.html;
-  h.src[h.srcLen] = 0;
+  const char *a = h.attr, *e = h.attr + h.attrLen;
+  std::string src = xmlAttr(a, e, "src");
+  if (src.empty()) src = xmlAttr(a, e, "xlink:href");
+  if (src.empty()) src = xmlAttr(a, e, "href");
+  if (src.empty()) return;
+  const bool data = src.compare(0, 5, "data:") == 0;
+  const std::string path = data ? std::string() : epubPath(d.book->base, src);
+  const int file = data ? -1 : zipFind(d.book->files, path);
+  const char *p = path.c_str();
   htmlBreak(d, 1);
-  for (const char *p = "[Image: "; *p; p++) htmlChar(d, *p);
-  for (int i = 0; i < h.srcLen; i++) {
-    uint8_t c = h.src[i];
-    if (c == '%' && isxdigit((uint8_t)h.src[i + 1]) && isxdigit((uint8_t)h.src[i + 2])) {
-      const char hex[3] = {h.src[i + 1], h.src[i + 2], 0};
-      c = strtoul(hex, nullptr, 16);
-      i += 2;
+  if (file >= 0 && kindOf(p) == K_IMG && !hasExt(p, ".gif") && !hasExt(p, ".webp") &&
+      d.book->images.size() < 2000) {
+    if (d.outLen && (d.mem[d.outLen - 1] == HTML_HEADING || d.mem[d.outLen - 1] == HTML_CHAPTER))
+      htmlOut(d, '\n');
+    if (h.chapter) { h.chapter = false; htmlOut(d, HTML_CHAPTER); htmlOut(d, '\n'); }
+    std::string alt = xmlAttr(a, e, "alt");
+    if (alt.size() > 120) {
+      size_t cutAt = 120;
+      while (cutAt && ((uint8_t)alt[cutAt] & 0xC0) == 0x80) cutAt--;
+      alt.resize(cutAt);
     }
-    if (c >= 32) htmlChar(d, c);
+    char num[12];
+    snprintf(num, sizeof(num), "%u", (unsigned)d.book->images.size());
+    d.book->images.push_back({file, alt, 0, 0, false});
+    htmlOut(d, HTML_IMAGE);
+    for (const char *q = num; *q; q++) htmlOut(d, *q);
+    h.newlines = 0;
+    h.space = false;
+  } else {
+    const std::string leaf = data ? "embedded" : path.substr(path.rfind('/') + 1);
+    for (const char *q = "[Image: "; *q; q++) htmlChar(d, *q);
+    for (const char ch : leaf)
+      if ((uint8_t)ch >= 32) htmlChar(d, ch);
+    htmlChar(d, ']');
   }
-  htmlChar(d, ']');
   htmlBreak(d, 1);
-}
-
-// Keeps the file name of <img src="..."> while the tag's attributes pass by.
-static void htmlImageAttr(HtmlStrip &h, uint8_t c) {
-  if (h.capture) {
-    const bool data = h.srcLen >= 5 && !memcmp(h.src, "data:", 5);
-    if (c == h.quote) h.capture = false;
-    else if (c == '/' && !data) h.srcLen = 0;
-    else if (!data && h.srcLen < sizeof(h.src) - 1) h.src[h.srcLen++] = c;
-  } else if (!h.quote) {
-    if ((c == '"' || c == '\'') && (uint8_t)h.tail[0] <= ' ' && !memcmp(h.tail + 1, "src=", 4)) {
-      h.capture = true;
-      h.srcLen = 0;
-    }
-    memmove(h.tail, h.tail + 1, 4);
-    h.tail[4] = tolower(c);
-  }
 }
 
 static void htmlTag(TextDoc &d) {
@@ -3585,10 +3755,13 @@ static void htmlTag(TextDoc &d) {
   h.state = H_TEXT;
   if (!close && h.last != '/') {
     const char *raw = is("script") ? "script" : is("style") ? "style" : is("title") ? "title"
-                    : h.epub && is("svg") ? "svg" : nullptr;
+ : nullptr;
     if (raw) { h.raw = raw; h.match = 0; h.state = H_RAW; return; }
   }
-  if (h.epub && !close && is("img")) {
+  if (h.epub && is("svg")) {
+    if (close) { if (h.svg) h.svg--; }
+    else if (h.last != '/' && h.svg < 200) h.svg++;
+  } else if (h.epub && !close && (is("img") || is("image"))) {
     htmlImage(d);
   } else if (is("br")) {
     if (h.newlines < 2) { htmlOut(d, '\n'); h.newlines++; }
@@ -3619,6 +3792,7 @@ static void htmlByte(TextDoc &d, uint8_t c) {
   switch (h.state) {
     case H_TEXT:
       if (c == '<') h.state = H_OPEN;
+      else if (h.svg) break;           // vector text is not part of the page
       else if (c == '&') { h.state = H_ENTITY; h.entLen = 0; }
       else htmlSource(d, c);
       break;
@@ -3629,9 +3803,7 @@ static void htmlByte(TextDoc &d, uint8_t c) {
         h.nameLen = 1;
         h.last = 0;
         h.quote = 0;
-        h.capture = false;
-        h.srcLen = 0;
-        memset(h.tail, ' ', sizeof(h.tail));
+        h.attrLen = 0;
         h.state = H_NAME;
       } else {                       // a literal '<'
         h.state = H_TEXT;
@@ -3645,7 +3817,10 @@ static void htmlByte(TextDoc &d, uint8_t c) {
       else { h.state = H_ATTR; h.last = c; }
       break;
     case H_ATTR:
-      if (h.epub && h.nameLen == 3 && !memcmp(h.name, "img", 3)) htmlImageAttr(h, c);
+      if (h.epub && h.attrLen < sizeof(h.attr) &&
+          ((h.nameLen == 3 && !memcmp(h.name, "img", 3)) ||
+           (h.nameLen == 5 && !memcmp(h.name, "image", 5))))
+        h.attr[h.attrLen++] = c;
       if (h.quote) { if (c == h.quote) h.quote = 0; }
       else if (c == '>') htmlTag(d);
       else {
@@ -3905,7 +4080,9 @@ static void epubStep(TextDoc &d) {
     uint8_t *text = zipEntry(d.fd, d.bytes, p);
     HtmlStrip &h = d.html;
     h.state = H_TEXT;                // nothing carries over from the last item
-    h.pre = h.glue = h.space = h.capture = false;
+    h.pre = h.glue = h.space = false;
+    h.svg = 0;
+    d.book->base = p.name.substr(0, p.name.rfind('/') + 1);   // npos + 1 == 0
     h.epub = h.chapter = true;
     htmlBreak(d, 2);
     if (text) {
@@ -4035,6 +4212,7 @@ static uint32_t txtLineLen(const TextDoc &d, uint32_t i) {
 static int txtExpand(TextDoc &d, uint32_t i) {
   txtRtl = txtArabic = false;
   if (i >= d.n) return 0;
+  if (d.book && d.mem[d.off[i]] == HTML_IMAGE) return 0;
   const uint32_t len = txtLineLen(d, i);
   const uint8_t *p = txtBytes(d, d.off[i], len);
   if (!p) { d.bad = true; return 0; }
@@ -4075,8 +4253,83 @@ static int txtExpand(TextDoc &d, uint32_t i) {
 }
 
 // ------------------------------------------------------------------- layout
-static int txtColsNow() { return txtArabic ? TXT_COLS_AR : TXT_COLS; }
-static int txtRowH() { return txtArabic ? AR_H : FONT_H; }
+static int txtColsNow() { return (SCR_W - 2 * TXT_MARGIN) / TXT_W[txtArabic][txtSize]; }
+static int txtRowH() { return TXT_H[txtArabic][txtSize] + TXT_GAP[txtSize]; }
+// an empty line in a book is a paragraph break: half height
+static int txtLineH(const TextDoc &d, int len) { return d.mem && !len ? txtRowH() / 2 : txtRowH(); }
+
+// The picture on line i, or -1.
+static int imageAt(const TextDoc &d, uint32_t i) {
+  if (!d.book || i >= d.n) return -1;
+  const uint32_t at = d.off[i];
+  if (at >= d.outLen || d.mem[at] != HTML_IMAGE) return -1;
+  uint32_t v = 0;
+  for (uint32_t k = at + 1; k < d.outLen && isdigit(d.mem[k]) && v < 100000; k++)
+    v = v * 10 + d.mem[k] - '0';
+  return v < d.book->images.size() ? (int)v : -1;
+}
+
+static void thumbFree() {
+  for (Thumb &t : thumbs) {
+    heap_caps_free(t.px);
+    t = {};
+  }
+}
+
+// Pixels of a picture's thumbnail, decoding it if needed. null: cannot be shown.
+static const uint16_t *thumbGet(TextDoc &d, int n) {
+  EpubImage &im = d.book->images[n];
+  if (im.bad) return nullptr;
+  Thumb *slot = &thumbs[0];
+  for (Thumb &t : thumbs) {
+    if (t.px && t.image == n) { t.used = ++thumbClock; return t.px; }
+    if (!t.px) slot = &t;
+    else if (slot->px && t.used < slot->used) slot = &t;
+  }
+  if (keptKeys & (PAD_CIRCLE | PAD_SQUARE)) return nullptr;     // leaving
+  gfx->setTextSize(1);
+  gfx->setTextColor(C_WHITE);
+  gfx->fillRect(0, SCR_H - 12, 110, 12, C_NAVY);
+  gfx->setCursor(4, SCR_H - 10);
+  gfx->print("Loading image...");
+  ByteSrc zip = {d.fd, nullptr, 0, d.bytes, 0};
+  const char *err = "";
+  if (!cbzLoad(zip, d.book->files[im.file], &err)) {
+    if (err) im.bad = true;          // null: cancelled, try again another time
+    return nullptr;
+  }
+  const float s = fminf(1.0f, fminf((float)THUMB_W / imgW, (float)THUMB_H / imgH));
+  const int w = max(1, (int)(imgW * s)), h = max(1, (int)(imgH * s));
+  uint16_t *px = (uint16_t *)heap_caps_malloc((size_t)w * h * 2, MALLOC_CAP_SPIRAM);
+  if (!px) { imgFree(); im.bad = true; return nullptr; }
+  for (int y = 0; y < h; y++) {      // every source pixel counts
+    const int y0 = y * imgH / h, y1 = max(y0 + 1, (y + 1) * imgH / h);
+    for (int x = 0; x < w; x++) {
+      const int x0 = x * imgW / w, x1 = max(x0 + 1, (x + 1) * imgW / w);
+      uint64_t r = 0, g = 0, b = 0;
+      for (int yy = y0; yy < y1; yy++) {
+        const uint16_t *p = imgBuf + (size_t)yy * imgW + x0;
+        for (int xx = x0; xx < x1; xx++, p++) { r += *p >> 11; g += (*p >> 5) & 63; b += *p & 31; }
+      }
+      const uint64_t c = (uint64_t)(x1 - x0) * (y1 - y0);
+      px[(size_t)y * w + x] = dither565((r * 255 + c * 31 / 2) / (c * 31), (g * 255 + c * 63 / 2) / (c * 63),
+                                        (b * 255 + c * 31 / 2) / (c * 31), x, y);
+    }
+  }
+  imgFree();
+  im.w = w;
+  im.h = h;
+  heap_caps_free(slot->px);
+  *slot = {n, px, ++thumbClock};
+  return px;
+}
+
+// Height of picture n's block, caption included; 0 = show it as text.
+static int imageH(TextDoc &d, int n) {
+  EpubImage &im = d.book->images[n];
+  if (!im.h && !im.bad) thumbGet(d, n);
+  return im.h && !im.bad ? im.h + 8 + (im.alt.empty() ? 0 : 18) : 0;
+}
 
 // One wrapped row of txtXl: returns where it ends, `next` = start of the next.
 static int txtBreak(int len, int start, int &next) {
@@ -4089,8 +4342,14 @@ static int txtBreak(int len, int start, int &next) {
 
 // Rows of a line; h = pixel height of each.
 static int txtRows(TextDoc &d, uint32_t line, int &h) {
+  const int img = imageAt(d, line);
+  if (img >= 0) {
+    h = imageH(d, img);
+    if (!h) h = TXT_H[0][txtSize] + TXT_GAP[txtSize];
+    return 1;
+  }
   const int len = txtExpand(d, line);
-  h = txtRowH();
+  h = txtLineH(d, len);
   if (!txtWrap) return 1;
   int rows = 0, at = 0;
   do { txtBreak(len, at, at); rows++; } while (at < len);
@@ -4127,12 +4386,14 @@ static void txtScroll(TextDoc &d, TextPos &p, int delta, int vis) {
 }
 
 static void txtPage(TextDoc &d, TextPos &p, int dir, int vis) {
-  for (int moved = 0; moved < vis - AR_H;) {
+  for (int moved = 0; moved < vis - txtRowH();) {
     const TextPos before = p;
     txtScroll(d, p, dir, vis);
     if (p.line == before.line && p.sub == before.sub) break;
     int h;
     txtRows(d, dir > 0 ? before.line : p.line, h);
+    // a tall picture further on must not be paged past without being shown
+    if (moved && moved + h > vis) { p = before; break; }
     moved += h;
   }
 }
@@ -4183,21 +4444,44 @@ static bool txtChapter(TextDoc &d, uint32_t from, int dir, bool md, uint32_t &ta
 // one-pixel gap (so "m", Arabic loops and teeth stay open).
 static inline uint16_t boldRow(uint16_t v) { return v | ((v >> 1) & (uint16_t)~(v << 1)); }
 
+// `alpha` 0..16 of fg over bg.
+static inline uint16_t mix565(uint16_t bg, uint16_t fg, int alpha) {
+  const int r = ((bg >> 11) * (16 - alpha) + (fg >> 11) * alpha) >> 4;
+  const int g = (((bg >> 5) & 63) * (16 - alpha) + ((fg >> 5) & 63) * alpha) >> 4;
+  const int b = ((bg & 31) * (16 - alpha) + (fg & 31) * alpha) >> 4;
+  return (r << 11) | (g << 5) | b;
+}
+
+// Glyphs at the current text size. Each screen pixel takes the share of the
+// font pixels under it, so 1x and 2x are exact and the middle size stays even.
 static void cvCells(const Canvas &c, int x, int y, const uint16_t *s, int n, bool arabic,
-                    uint16_t color, bool bold) {
-  const int w = arabic ? AR_W : FONT_W, height = arabic ? AR_H : FONT_H;
+                    uint16_t color, uint16_t bg, bool bold) {
+  const int sw = arabic ? AR_W : FONT_W, sh = arabic ? AR_H : FONT_H;
+  const int w = TXT_W[arabic][txtSize], h = TXT_H[arabic][txtSize];
   for (int i = 0; i < n && x < SCR_W; i++, x += w) {
-    uint16_t ch = s[i];
+    const uint16_t ch = s[i];
     const uint8_t *g = arabic ? arGlyph(ch) : FONT6X12[(ch >= 32 && ch <= 126 ? ch : '?') - 32];
-    for (int row = 0; row < height; row++) {
-      const int yy = y + row - c.y;
-      if (!g[row] || yy < 0 || yy >= c.h) continue;
-      uint16_t bits = (uint16_t)g[row] << 8;
-      if (bold) bits = boldRow(bits);
+    uint16_t rows[16];
+    for (int r = 0; r < sh; r++) {
+      rows[r] = (uint16_t)g[r] << 8;
+      if (bold) rows[r] = boldRow(rows[r]);
+    }
+    for (int dy = 0; dy < h; dy++) {
+      const int yy = y + dy - c.y;
+      if (yy < 0 || yy >= c.h) continue;
       uint16_t *p = c.px + (size_t)yy * c.w;
-      for (int col = 0; bits; col++, bits <<= 1) {
-        const int xx = x + col - c.x;
-        if ((bits & 0x8000) && xx >= 0 && xx < c.w) p[xx] = color;
+      const int y0 = dy * sh, y1 = y0 + sh;              // in 1/h font pixels
+      for (int dx = 0; dx < w; dx++) {
+        const int xx = x + dx - c.x;
+        if (xx < 0 || xx >= c.w) continue;
+        const int x0 = dx * sw, x1 = x0 + sw;            // in 1/w font pixels
+        int lit = 0;
+        for (int fy = y0 / h; fy * h < y1; fy++) {
+          const int cover = min(y1, (fy + 1) * h) - max(y0, fy * h);
+          for (int fx = x0 / w; fx * w < x1; fx++)
+            if (rows[fy] & (0x8000 >> fx)) lit += cover * (min(x1, (fx + 1) * w) - max(x0, fx * w));
+        }
+        if (lit) p[xx] = mix565(bg, color, lit * 16 / (sw * sh));
       }
     }
   }
@@ -4218,7 +4502,7 @@ static void txtSizeText(char *out, size_t cap, uint32_t b) {
   else snprintf(out, cap, "%.1fM", b / 1048576.0f);
 }
 
-static int txtArea() { return txtBars ? 17 * FONT_H : SCR_H; }
+static int txtArea() { return txtBars ? 204 : SCR_H - 4; }
 
 // Draws one page into fb[0] and sends it in one transfer (no flicker).
 // Returns how far the widest visible line can be scrolled sideways.
@@ -4229,22 +4513,58 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
   static const uint16_t heads[] = {C_CYAN,  C_WHITE, C_NAVY};
   static const uint16_t errs[]  = {0xFA8A,  0xFA8A,  0xA000};
   static const uint16_t warns[] = {C_YELLOW, C_YELLOW, 0x8A00};
+  static const uint16_t rules[] = {0x31A6,  0x1A43,  0xC618};     // subtle dividers
   const Canvas c = {fb[0], 0, 0, SCR_W, SCR_H};
-  cvFill(c, 0, 0, SCR_W, SCR_H, bgs[txtTheme]);
+  const uint16_t bg = bgs[txtTheme], rule = rules[txtTheme];
+  cvFill(c, 0, 0, SCR_W, SCR_H, bg);
 
-  const int first = txtBars ? 15 : 0, end = first + txtArea();
+  const int first = txtBars ? 18 : 2, end = first + txtArea();
   const bool bold = txtTheme == 2;
   const bool md = hasExt(name, ".md"), log = hasExt(name, ".log");
   uint32_t line = top.line, lastEnd = 0;
   int y = first, sub = top.sub, longest = 0;
   bool room = true;
+  txtShownImage = -1;
   while (room && line < txtAvail(d)) {
+    const int img = imageAt(d, line);
+    if (img >= 0) {
+      int h = imageH(d, img);
+      const EpubImage &im = d.book->images[img];
+      if (h) {
+        if (y + h > end) break;
+        const int x = (SCR_W - im.w) / 2, iy = y + 4;
+        const uint16_t *px = thumbGet(d, img);
+        if (txtShownImage < 0) {       // the one Cross opens
+          txtShownImage = img;
+          cvFill(c, x - 3, iy - 3, im.w + 6, im.h + 6, T_ACC);
+          cvFill(c, x - 1, iy - 1, im.w + 2, im.h + 2, bg);
+        }
+        for (int row = 0; px && row < im.h; row++)
+          memcpy(c.px + (size_t)(iy + row) * SCR_W + x, px + (size_t)row * im.w, im.w * 2);
+        if (!im.alt.empty()) {
+          const std::string cap = fitText(im.alt, SCR_W - 2 * TXT_MARGIN, false, 0);
+          cvUtf8(c, (SCR_W - textW(cap, false)) / 2, iy + im.h + 3, cap, fgs[txtTheme], false);
+        }
+      } else {                         // cannot be decoded
+        h = TXT_H[0][txtSize] + TXT_GAP[txtSize];
+        if (y + h > end) break;
+        static const char *what = "[Image]";
+        uint16_t cells[8];
+        for (int i = 0; i < 7; i++) cells[i] = what[i];
+        cvCells(c, TXT_MARGIN, y, cells, 7, false, warns[txtTheme], bg, bold);
+      }
+      y += h;
+      lastEnd = line + 1 < d.n ? d.off[line + 1] : d.size;
+      line++;
+      sub = 0;
+      continue;
+    }
     const int len = txtExpand(d, line);
-    const int h = txtRowH(), cols = txtColsNow();
+    const int h = txtLineH(d, len), cols = txtColsNow(), cw = TXT_W[txtArabic][txtSize];
     longest = max(longest, len - cols);
     uint16_t color = fgs[txtTheme];
-    if (md && len && txtXl[0] == '#') color = heads[txtTheme];
-    if (d.mem && d.mem[d.off[line]] == HTML_HEADING) color = heads[txtTheme];
+    bool heading = d.mem && d.off[line] < d.outLen && d.mem[d.off[line]] == HTML_HEADING;
+    if (heading || (md && len && txtXl[0] == '#')) { color = heads[txtTheme]; heading = true; }
     if (log) {
       if (xlHas(len, "ERR") || xlHas(len, "FAIL") || xlHas(len, "E (")) color = errs[txtTheme];
       else if (xlHas(len, "WARN") || xlHas(len, "W (")) color = warns[txtTheme];
@@ -4262,94 +4582,94 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
       if (skip > 0) { skip--; continue; }
       if (y + h > end) { room = false; break; }
       int n = stop - from;
-      if (!txtArabic) {
-        cvCells(c, 1, y, txtXl + from, n, false, color, bold);
+      if (d.mem && !len) {
+        cvFill(c, SCR_W / 2 - 16, y + h / 2, 32, 1, rule);       // paragraph break
+      } else if (!txtArabic) {
+        cvCells(c, TXT_MARGIN, y, txtXl + from, n, false, color, bg, bold);
       } else {
-        uint16_t out[TXT_COLS_AR];
+        uint16_t out[(SCR_W - 2 * TXT_MARGIN) / 8];
         while (n && txtXl[from + n - 1] == ' ') n--;
         arVisual(txtXl + from, n, txtRtl, out);
-        cvCells(c, txtRtl ? SCR_W - 2 - n * AR_W : 1, y, out, n, true, color, bold);
+        cvCells(c, txtRtl ? SCR_W - TXT_MARGIN - n * cw : TXT_MARGIN, y, out, n, true, color, bg, bold);
       }
       y += h;
+      if (heading && at >= len) cvFill(c, TXT_MARGIN, y - 1, SCR_W - 2 * TXT_MARGIN, 1, rule);
     } while (at < len);
     lastEnd = line + 1 < d.n ? d.off[line + 1] : d.size;
     line++;
     sub = 0;
   }
-  if (!d.n && d.done) cvGlyphs(c, 1, first, "(empty file)", fgs[txtTheme]);
+  if (!d.n && d.done) cvGlyphs(c, TXT_MARGIN, first, "(empty file)", fgs[txtTheme]);
 
   if (txtBars) {
-    char size[12], info[TXT_COLS + 1], total[16];
-    txtSizeText(size, sizeof(size), d.bytes);
-    cvFill(c, 0, 0, SCR_W, 14, C_NAVY);
-    cvUtf8(c, 1, -1, fitText(name, 262, false, 6), C_WHITE, false);
-    cvGlyphs(c, SCR_W - 2 - (int)strlen(size) * FONT_W, 1, size, C_WHITE);
+    char size[20], info[TXT_COLS + 1], total[16], bytes[12];
+    txtSizeText(bytes, sizeof(bytes), d.bytes);
+    snprintf(size, sizeof(size), "%c  %s", "SML"[txtSize], bytes);
+    cvFill(c, 0, 0, SCR_W, 16, C_NAVY);
+    cvUtf8(c, 4, 0, fitText(name, 310 - (int)strlen(size) * FONT_W - 8, false, 6), C_WHITE, false);
+    cvGlyphs(c, SCR_W - 4 - (int)strlen(size) * FONT_W, 2, size, C_WHITE);
     snprintf(total, sizeof(total), "%lu%s", (unsigned long)txtAvail(d),
              d.full ? " max" : d.done ? "" : "+");
     unsigned pct = d.size ? (unsigned)((uint64_t)lastEnd * 100 / d.size) : 100;
     if (d.mem && !d.done) pct = pct * txtIndexed(d) / 100;       // estimate
+    if (pct > 100) pct = 100;
     snprintf(info, sizeof(info), "L%lu/%s %u%% %s%s",
              (unsigned long)(d.n ? top.line + 1 : 0), total, pct,
-             txtWrap ? "WRAP" : "H-SCROLL", d.bad ? " READ ERR" : "");
-    cvFill(c, 0, SCR_H - 14, SCR_W, 14, C_NAVY);
-    cvGlyphs(c, 1, SCR_H - 13, info, C_WHITE);
-    const char *keys = "X:wrap L2/R2:jump O:exit";
-    if (strlen(info) + strlen(keys) < TXT_COLS)
-      cvGlyphs(c, SCR_W - 1 - (int)strlen(keys) * FONT_W, SCR_H - 13, keys, C_GRAY);
+             txtWrap ? "" : "H-SCROLL", d.bad ? " READ ERR" : "");
+    cvFill(c, 0, SCR_H - 16, SCR_W, 16, C_NAVY);
+    cvGlyphs(c, 4, SCR_H - 15, info, C_WHITE);
+    const char *keys = txtShownImage >= 0 ? "X:view TRI:size O:exit" : "X:wrap TRI:size R3:color";
+    if (strlen(info) + strlen(keys) < TXT_COLS - 2)
+      cvGlyphs(c, SCR_W - 4 - (int)strlen(keys) * FONT_W, SCR_H - 15, keys, C_GRAY);
+    cvFill(c, 0, SCR_H - 3, SCR_W, 3, T_LINE);                   // reading progress
+    cvFill(c, 0, SCR_H - 3, SCR_W * pct / 100, 3, T_ACC);
   }
   gfx->draw16bitRGBBitmap(0, 0, fb[0], SCR_W, SCR_H);
   return longest;
 }
 
-// The pictures inside an .epub, in the comic viewer. Starts at the placeholder
-// on or just below the current line, else the last one above it.
-static void epubImages(const std::string &path, const char *name, TextDoc &d, uint32_t line) {
+// Next text size, keeping the first character on screen on screen.
+static void txtResize(TextDoc &d, TextPos &p) {
+  int offset = 0;
+  if (imageAt(d, p.line) < 0 && p.sub) {
+    const int len = txtExpand(d, p.line);
+    for (int i = 0; i < p.sub && offset < len; i++) txtBreak(len, offset, offset);
+  }
+  txtSize = (txtSize + 1) % 3;
+  p.sub = 0;
+  if (!offset || !txtWrap) return;
+  const int len = txtExpand(d, p.line);
+  for (int at = 0;;) {
+    txtBreak(len, at, at);
+    if (at > offset || at >= len) break;
+    p.sub++;
+  }
+}
+
+// The pictures inside an .epub, in the zoom viewer, starting at entry `file`.
+static void epubImages(const std::string &path, const char *name, TextDoc &d, int file) {
   ByteSrc zip = {d.fd, nullptr, 0, d.bytes, 0};
   std::vector<ZipPage> pages;
   const char *err = "";
+  thumbFree();                       // room for full-size decoding
   if (!cbzList(zip, pages, &err)) {
     message("No pictures", err);
     waitMs(1500);
     return;
   }
   int page = 0;
-  const uint32_t from = line < d.n ? d.off[line] : 0;
-  const char *mem = (const char *)d.mem, *hit = nullptr;
-  for (uint32_t i = 0; i + 8 < d.outLen; i++) {
-    if (memcmp(mem + i, "[Image: ", 8)) continue;
-    if (i < from) hit = mem + i + 8;
-    else {
-      if (i < from + 900 || !hit) hit = mem + i + 8;
-      break;
-    }
-  }
-  if (hit) {
-    const char *stop = (const char *)memchr(hit, ']', mem + d.outLen - hit);
-    const std::string want(hit, stop ? stop - hit : 0);
-    for (size_t i = 0; i < pages.size(); i++)
-      if (pages[i].name.substr(pages[i].name.rfind('/') + 1) == want) { page = i; break; }
-  }
-  const int n = pages.size();
-  imgInfo = false;
-  while (!usbLost(path)) {
-    char wait[32];
-    snprintf(wait, sizeof(wait), "%d / %d", page + 1, n);
-    message("Loading image", wait);
-    PlayResult r;
-    if (cbzLoad(zip, pages[page], &err)) {
-      r = imgShow(path, name, page, n);
-    } else {
-      if (!err) break;                                  // cancelled
-      picError(std::string("Image ") + wait, err);
-      uint16_t k = 0;
-      while (!(k & (PAD_CIRCLE | PAD_SQUARE | PAD_R1 | PAD_L1)) && !usbLost(path)) k = waitMs(100);
-      r = (k & PAD_R1) && page + 1 < n ? PLAY_NEXT : (k & PAD_L1) && page > 0 ? PLAY_PREV
-        : (k & (PAD_R1 | PAD_L1)) ? PLAY_CONTINUE : PLAY_STOP;
-    }
-    if (r == PLAY_STOP) break;
-    if (r == PLAY_NEXT) page++;
-    if (r == PLAY_PREV) page--;
-  }
+  for (size_t i = 0; file >= 0 && i < pages.size(); i++)
+    if (pages[i].lho == d.book->files[file].lho) page = i;
+  showPages(path, name, zip, pages, page, 0);
+}
+
+// Where the gallery starts: the picture on or just below this line, else above.
+static int epubNearest(TextDoc &d, uint32_t line) {
+  for (uint32_t i = line; i < d.n && i < line + 12; i++)
+    if (imageAt(d, i) >= 0) return d.book->images[imageAt(d, i)].file;
+  for (uint32_t i = line; i-- > 0;)
+    if (imageAt(d, i) >= 0) return d.book->images[imageAt(d, i)].file;
+  return -1;
 }
 
 static void viewText(const std::string &path, const char *name) {
@@ -4413,6 +4733,8 @@ static void viewText(const std::string &path, const char *name) {
   const uint32_t mark = saved ? saved->lineIndex : 0;
 
   // cancelled while opening: nothing is saved, the old mark stays
+  keptKeys = 0;
+  txtShownImage = -1;
   bool open = txtEnsure(d, mark + 40), dirty = true;
   if (open && txtAvail(d)) pos.line = min(mark, txtAvail(d) - 1);
   if (open) live = {L_TXT, key, pos.line, 0, false};
@@ -4422,14 +4744,17 @@ static void viewText(const std::string &path, const char *name) {
   uint32_t drawnAt = 0;
 
   while (open) {
-    const uint16_t k = pollInput();
+    const uint16_t k = pollInput() | keptKeys;     // and presses made while decoding
+    keptKeys = 0;
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
+    const char typed = kbKey == K2_CHAR ? kbText[0] : 0;
+    if (typed) kbKey = 0;
     // .epub: Select (or the I key) shows the pictures inside the book
-    if (d.book && ((k & PAD_SELECT) ||
-                   (kbKey == K2_CHAR && (!strcmp(kbText, "i") || !strcmp(kbText, "I"))))) {
-      kbKey = 0;
-      epubImages(path, name, d, pos.line);
+    if (d.book && ((k & PAD_SELECT) || typed == 'i' || typed == 'I')) {
+      epubImages(path, name, d, epubNearest(d, pos.line));
+      keptKeys = 0;
       dirty = true;
+      continue;
     }
     const TextPos before = pos;
     const int vd = heldVertical(40);
@@ -4465,6 +4790,12 @@ static void viewText(const std::string &path, const char *name) {
       hcol = 0;
       dirty = true;
     }
+    if ((k & PAD_CROSS) && d.book && txtShownImage >= 0) {
+      epubImages(path, name, d, d.book->images[txtShownImage].file);
+      keptKeys = 0;
+      dirty = true;
+      continue;                      // same line as before
+    }
     if (k & PAD_CROSS) {
       txtWrap = !txtWrap;
       if (!hasExt(name, ".csv")) txtWrapPref = txtWrap;
@@ -4473,7 +4804,12 @@ static void viewText(const std::string &path, const char *name) {
       dirty = true;
     }
     if (k & PAD_L3) { txtBars = !txtBars; vis = txtArea(); dirty = true; }
-    if (k & PAD_TRIANGLE) { txtTheme = (txtTheme + 1) % 3; dirty = true; }
+    if ((k & PAD_TRIANGLE) || typed == 'f' || typed == 'F') {
+      txtResize(d, pos);
+      hcol = 0;
+      dirty = true;
+    }
+    if ((k & PAD_R3) || typed == 't' || typed == 'T') { txtTheme = (txtTheme + 1) % 3; dirty = true; }
     const int side = repeatStep(rh, txtWrap ? 0 : heldHorizontal(48), 250, 80);
     if (side) {
       const int old = hcol;
@@ -4500,6 +4836,9 @@ static void viewText(const std::string &path, const char *name) {
   }
 
   saveLive();
+  savePrefs();                       // the text size
+  thumbFree();
+  keptKeys = 0;
   delete d.book;
   heap_caps_free(d.off);
   heap_caps_free(d.mem);
@@ -4535,7 +4874,7 @@ static int dragAnchor = 0, dragLast = 0;
 // changed, from the idle browser or on the way to the boot menu.
 static uint32_t prefsPack() {
   return (uint32_t)volumePct | ((uint32_t)backlight << 8) | ((uint32_t)sortKey << 16) |
-         ((uint32_t)sortDesc << 18) | ((uint32_t)picMode << 19);
+         ((uint32_t)sortDesc << 18) | ((uint32_t)picMode << 19) | ((uint32_t)txtSize << 21);
 }
 
 static void savePrefs() {
@@ -4555,6 +4894,7 @@ static void loadPrefs() {
       sortKey = (SortKey)key;
       sortDesc = (p >> 18) & 1;
       picMode = ((p >> 19) & 3) % PIC_MODES;
+      txtSize = ((p >> 21) & 3) % 3;
       ledcWrite(TFT_BL, backlight);
     }
   }
