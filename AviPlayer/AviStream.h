@@ -1,4 +1,4 @@
-// Seekable AVI (MJPEG + PCM) demuxer. Same parsing as AviDemux.h, plus
+// Seekable AVI (MJPEG + PCM or MP3) demuxer. Same parsing as AviDemux.h, plus
 // position tracking, idx1-based seeking and a chunk-hopping fallback.
 #pragma once
 #include <stdint.h>
@@ -19,7 +19,17 @@ public:
   uint32_t sampleRate = 0;
 
   uint32_t index = 0;         // frame number of the last VIDEO chunk returned
-  uint32_t audioBytes = 0;    // audio payload located before the read position
+  // Audio located before the read position: chunks for block-based MP3
+  // (dwSampleSize 0, what FFmpeg writes for CBR and VBR), otherwise bytes.
+  uint32_t audioPos = 0;
+  uint32_t audioScale = 0, audioTick = 0, audioSampleSize = 0, avgBytes = 0;
+
+  // Media time of audioPos, in microseconds.
+  int64_t audioUs() const {
+    if (perChunk()) return (int64_t)((uint64_t)audioPos * 1000000ULL * audioScale / audioTick);
+    const uint32_t bps = audioFormat == 0x55 ? avgBytes : sampleRate * channels * 2;
+    return bps ? (int64_t)((uint64_t)audioPos * 1000000ULL / bps) : 0;
+  }
 
   bool open(const char *path, uint8_t *buf, size_t cap) {
     close();
@@ -27,7 +37,8 @@ public:
     _bufOff = 0; _pos = _len = 0; _left = _next = 0;
     usPerFrame = totalFrames = 0; width = height = 0; isMjpeg = hasAudio = false;
     audioFormat = channels = bits = 0; sampleRate = 0;
-    index = audioBytes = _frame = 0;
+    index = audioPos = _frame = 0;
+    audioScale = audioTick = audioSampleSize = avgBytes = 0;
     _fd = ::open(path, O_RDONLY);
     if (_fd < 0) return false;
 
@@ -67,6 +78,10 @@ public:
           uint32_t scale = le32(d + 20), rate = le32(d + 24);
           if (scale && rate) usPerFrame = (uint32_t)(1000000ULL * scale / rate);
           if (le32(d + 32) > totalFrames) totalFrames = le32(d + 32);
+        } else if (strType == 2) {
+          audioScale = le32(d + 20);
+          audioTick = le32(d + 24);
+          audioSampleSize = le32(d + 44);
         }
       } else if (strType == 1) {           // BITMAPINFOHEADER
         width = (uint16_t)le32(d + 4);
@@ -76,6 +91,7 @@ public:
         audioFormat = le16(d);
         channels = le16(d + 2);
         sampleRate = le32(d + 4);
+        avgBytes = le32(d + 8);
         bits = le16(d + 14);
         hasAudio = true;
       }
@@ -102,7 +118,7 @@ public:
         size = s; _left = s;
         _next = tell() + s + (s & 1);
         if (ty == VIDEO) index = _frame++;
-        else audioBytes += s;
+        else audioPos += perChunk() ? 1 : s;
         return ty;
       }
       if (!drop(s + (s & 1))) return END;  // JUNK, idx1, ix##, ...
@@ -155,6 +171,10 @@ private:
   bool _indexTried = false;
   uint32_t *_off = nullptr, *_aud = nullptr, _count = 0;
 
+  bool perChunk() const {
+    return audioFormat == 0x55 && !audioSampleSize && audioScale && audioTick;
+  }
+
   static uint16_t le16(const uint8_t *p) { return p[0] | (p[1] << 8); }
   static uint32_t le32(const uint8_t *p) {
     return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -175,7 +195,7 @@ private:
     return true;
   }
   bool rewind() {
-    _frame = 0; audioBytes = 0; _left = 0;
+    _frame = 0; audioPos = 0; _left = 0;
     _next = _moviStart;
     return seek(_moviStart);
   }
@@ -189,7 +209,7 @@ private:
     _frame = frame;
     _left = 0;
     _next = _off[frame];
-    audioBytes = _aud[frame];
+    audioPos = _aud[frame];
     return true;
   }
   // Reads idx1 once per file, into PSRAM. Read position is restored.
@@ -212,7 +232,7 @@ private:
         uint32_t off = le32(h + 8);
         if (!haveBase) { base = off < _moviPos ? _moviPos : 0; haveBase = true; }
         if (t == VIDEO) { _off[_count] = base + off; _aud[_count] = audio; _count++; }
-        else audio += le32(h + 12);
+        else audio += perChunk() ? 1 : le32(h + 12);
       }
     }
     seek(back);

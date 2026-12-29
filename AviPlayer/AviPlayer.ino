@@ -53,6 +53,7 @@
 #include "FontArabic.h"
 #include "Ps2Kbd.h"
 #include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
+#include "AviMp3.h"               // MP3 audio inside .avi
 
 #define VIDEO_DIR     "/videos"
 #define JPEG_SLOTS    24
@@ -1259,9 +1260,8 @@ static void readerTask(void *) {
     } else if (wantAudio) {
       size_t n;
       while (!abortFile && (n = avi.read(chunk, sizeof(chunk))) > 0) {
-        size_t sent = 0;
-        while (!abortFile && sent < n)
-          sent += xStreamBufferSend(audioSB, chunk + sent, n - sent, pdMS_TO_TICKS(20));
+        if (aviMp3.dec) aviMp3.feed(chunk, n, audioPush);
+        else audioPush(chunk, n);
       }
     }                                // no audio stream: chunks are skipped
   }
@@ -1315,6 +1315,43 @@ static bool decode(const Frame &f, int target, Shot &s) {
 }
 
 static bool readerActive = false;
+static AviMp3 aviMp3;                // used by the reader task only, while it runs
+
+// Internal RAM when there is room to spare (faster), else PSRAM.
+static Mp3Dec *mp3Alloc() {
+  Mp3Dec *d = nullptr;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > sizeof(Mp3Dec) + 96 * 1024)
+    d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!d) d = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_SPIRAM);
+  return d;
+}
+
+static void aviMp3Free() {
+  heap_caps_free(aviMp3.dec);
+  aviMp3.dec = nullptr;
+}
+
+// Reader task: queue audio, waiting for room. false = the file is closing.
+static bool audioPush(const uint8_t *p, size_t n) {
+  size_t sent = 0;
+  while (!abortFile && sent < n)
+    sent += xStreamBufferSend(audioSB, p + sent, n - sent, pdMS_TO_TICKS(20));
+  return !abortFile;
+}
+
+// Sample rate of the first MP3 frame; 0 = none found. Leaves the file rewound.
+static int aviMp3Probe() {
+  uint32_t size;
+  AviStream::Type t;
+  int rate = 0, tries = 0;
+  while (!rate && tries < 16 && (t = avi.next(size)) != AviStream::END)
+    if (t == AviStream::AUDIO) {
+      tries++;
+      rate = AviMp3::findRate(aviMp3.buf, avi.read(aviMp3.buf, sizeof(aviMp3.buf)));
+    }
+  avi.seekFrame(0);
+  return rate;
+}
 
 static void startPipeline(struct MediaClock &clock) {
   xQueueReset(freeQ);
@@ -1323,15 +1360,19 @@ static void startPipeline(struct MediaClock &clock) {
   const bool sound = avi.hasAudio;
   int64_t startUs = (int64_t)avi.index * avi.usPerFrame;
   if (sound) {
-    audioPrepare(avi.sampleRate, avi.channels);
-    startUs = (int64_t)((uint64_t)avi.audioBytes * 1000000ULL /
-                        (avi.sampleRate * avi.channels * 2));
+    if (aviMp3.dec) {                // decoded to mono before the stream buffer
+      aviMp3.reset();
+      audioPrepare(aviMp3.rate, 1);
+    } else {
+      audioPrepare(avi.sampleRate, avi.channels);
+    }
+    startUs = avi.audioUs();
   } else {
     xStreamBufferReset(audioSB);
   }
   abortFile = false;
   readerActive = true;
-  xTaskCreatePinnedToCore(readerTask, "reader", 6144, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(readerTask, "reader", 8192, nullptr, 3, nullptr, 0);
 
   // prebuffer
   uint32_t t = millis();
@@ -1365,11 +1406,24 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     message("Unsupported file", "Need MJPEG <=320x240");
     return PLAY_BAD;
   }
-  if (avi.hasAudio && (avi.audioFormat != 1 || avi.channels < 1 || avi.channels > 2 ||
-                       avi.bits != 16 || avi.sampleRate < 8000 || avi.sampleRate > 48000)) {
+  const bool mp3 = avi.audioFormat == 0x55;
+  if (avi.hasAudio && ((avi.audioFormat != 1 && !mp3) || avi.channels < 1 || avi.channels > 2 ||
+                       (!mp3 && avi.bits != 16) || avi.sampleRate < 8000 || avi.sampleRate > 48000)) {
     avi.close();
-    message("Unsupported audio", "Need pcm_s16le");
+    message("Unsupported audio", "Need pcm_s16le or mp3");
     return PLAY_BAD;
+  }
+  if (avi.hasAudio && mp3) {
+    const char *why = nullptr;
+    aviMp3.rate = aviMp3Probe();
+    if (aviMp3.rate < 8000) why = "No Layer III frames";
+    else if (!(aviMp3.dec = mp3Alloc())) why = "Out of memory";
+    if (why) {
+      avi.close();
+      message("Unsupported audio", why);
+      return PLAY_BAD;
+    }
+    mp3Init(aviMp3.dec);
   }
   const uint32_t durMs = (uint32_t)((uint64_t)avi.totalFrames * avi.usPerFrame / 1000);
   const char *src = sourceOf(path);
@@ -1474,6 +1528,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   displayWaitIdle();
   audioSilence();                      // zeros into I2S before the file goes away
   avi.close();                         // the only close, after decoding ended
+  aviMp3Free();
   PlayResult result = requested(finished);
   live.a = posMs;
   live.done = result == PLAY_DONE;                           // DONE clears it
@@ -1729,12 +1784,7 @@ static PlayResult playMp3(const std::string &path, const char *name) {
     base += n - 3;
   }
 
-  Mp3Dec *dec = nullptr;
-  if (found) {
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > sizeof(Mp3Dec) + 96 * 1024)
-      dec = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!dec) dec = (Mp3Dec *)heap_caps_malloc(sizeof(Mp3Dec), MALLOC_CAP_SPIRAM);
-  }
+  Mp3Dec *dec = found ? mp3Alloc() : nullptr;
   if (!dec) {
     if (fd >= 0) ::close(fd);
     message("Unsupported MP3", found ? "Out of memory" : "No Layer III audio");
