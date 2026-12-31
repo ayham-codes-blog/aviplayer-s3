@@ -53,6 +53,7 @@
 #include "FontArabic.h"
 #include "Ps2Kbd.h"
 #include "Ps2Mouse.h"
+#include "WebpDec.h"              // VP8 / VP8L still pictures
 #include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
 #include "AviMp3.h"               // MP3 audio inside .avi
 
@@ -120,8 +121,6 @@
 #define VIZ_BARS       28
 #define VIZ_Y          162
 #define VIZ_H          46
-#define CUR_W          11                      // mouse arrow
-#define CUR_H          16
 #define CUR_HIDE_MS    3000
 #define HUD_BTN_X      232                     // "Bookmarks" button in the overlay
 #define HUD_BTN_W      58
@@ -165,7 +164,7 @@ static Arduino_GFX *gfx = new Arduino_ILI9341(
 static bool oldPanelSetup = false;   // A/B switch on the viewer's test card
 #endif
 
-enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLAY_BAD };
+enum PlayResult { PLAY_CONTINUE, PLAY_STOP, PLAY_NEXT, PLAY_PREV, PLAY_DONE, PLAY_BAD, PLAY_JUMP };
 
 // ONCE: a finished file returns to the browser. REPEAT 1: it starts again.
 enum PlayMode { MODE_ONCE, MODE_REPEAT };
@@ -590,7 +589,7 @@ static int mouseHX = SCR_W, mouseHY = SCR_H;         // half pixels
 static bool curShown = false;                        // wanted
 static bool curOn = false;                           // on the panel now, at curAt
 static CurRect curAt = {0, 0, 0, 0};
-static uint16_t curPatch[CUR_BOX * CUR_BOX], curArrow[CUR_BOX * CUR_BOX];
+static uint16_t curPatch[CUR_W * CUR_H], curArrow[CUR_W * CUR_H];
 static uint32_t curMovedAt = 0;
 static uint8_t curTopRun = 0;                        // motion packets in the top strip
 static uint16_t *shadow = nullptr;
@@ -604,9 +603,8 @@ static bool topArmed() { return curShown && curTopRun >= 3; }
 
 // X outline, o fill, . see-through
 static const char *const CUR_SHAPE[CUR_H] = {
-    "X..........", "XX.........", "XoX........", "XooX.......", "XoooX......", "XooooX.....",
-    "XoooooX....", "XooooooX...", "XoooooooX..", "XooooooooX.", "XoooooXXXXX", "XooXooX....",
-    "XoX.XooX...", "XX..XooX...", "X....XooX..", ".....XXXX.."};
+    "X.........", "XX........", "XoX.......", "XooX......", "XoooX.....", "XooooX....",
+    "XoooooX...", "XooooooX..", "XooooXXXXX", "XoXXoX....", "XX..XoX...", ".....XX..."};
 
 // Draws the arrow at (cx, cy) into panel row y, held in line[0..w) from x.
 static void curRow(uint16_t *line, int x, int y, int w, int cx, int cy) {
@@ -2989,7 +2987,7 @@ static void picProbe(ByteSrc &src, PicInfo &p) {
     p.type = PT_GIF;
     p.w = rd16(h + 6);
     p.h = rd16(h + 8);
-  } else if (n >= 30 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WEBP", 4)) {
+  } else if (n >= 20 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WEBP", 4)) {
     p.type = PT_WEBP;
     if (!memcmp(h + 12, "VP8X", 4)) {
       p.w = (rd32(h + 24) & 0xFFFFFF) + 1;
@@ -3967,6 +3965,55 @@ static bool loadBmp(ByteSrc &src, const char **err) {
   return ok;
 }
 
+// WebP: the whole file is held in PSRAM, pixels arrive row by row.
+static int webpBegin(void *, int w, int h) {
+  int f = 1;
+  while (w / f > IMG_MAX_W || h / f > IMG_MAX_H) f++;
+  while (jpgFitW && w / (f + 1) >= jpgFitW && h / (f + 1) >= jpgFitH) f++;   // thumbnails
+  imgFullW = w;
+  imgFullH = h;
+  imgW = w / f;
+  imgH = h / f;
+  return imgW && imgH && imgAlloc((size_t)imgW * imgH * 2) ? f : 0;
+}
+static void webpRow(void *, int y, const uint8_t *p, int n) {
+  uint16_t *o = imgBuf + (size_t)y * imgW;
+  for (int x = 0; x < n; x++, p += 3) o[x] = dither565(p[0], p[1], p[2], x, y);
+}
+static bool webpTick(void *ctx) {
+  uint32_t &polled = *(uint32_t *)ctx;
+  if (millis() - polled <= 50) return true;
+  polled = millis();
+  const bool stop = decodeCancelled();
+  vTaskDelay(1);
+  return !stop;
+}
+
+static bool loadWebp(ByteSrc &src, const char **err) {
+  if (!src.len || src.len > IMG_FILE_MAX) { *err = "WebP over 8 MB"; return false; }
+  const uint8_t *data = src.mem;
+  uint8_t *file = nullptr;
+  if (!data) {
+    file = (uint8_t *)heap_caps_malloc(src.len, MALLOC_CAP_SPIRAM);
+    if (!file) { *err = "Out of PSRAM"; return false; }
+    src.pos = 0;
+    if (!srcRead(src, file, src.len)) {
+      heap_caps_free(file);
+      *err = "Read error";
+      return false;
+    }
+    data = file;
+  }
+  uint32_t polled = millis();
+  const WpSink sink = {&polled, webpBegin, webpRow, webpTick};
+  const WpResult r = webpDecode(data, src.len, sink);
+  heap_caps_free(file);
+  if (r == WP_OK) return true;
+  imgFree();
+  *err = r == WP_CANCEL ? nullptr : r == WP_MEM ? "Out of PSRAM" : "Bad WebP data";
+  return false;
+}
+
 // Picks the decoder from the file's own header. *err == nullptr: cancelled.
 static bool loadPicture(ByteSrc &src, const char **err) {
   picProbe(src, picInfo);
@@ -3976,7 +4023,7 @@ static bool loadPicture(ByteSrc &src, const char **err) {
     case PT_BMP:  return loadBmp(src, err);
     case PT_PNG:  return loadPng(src, err);
     case PT_GIF:  *err = "GIF image"; return false;
-    case PT_WEBP: *err = "WebP image"; return false;
+    case PT_WEBP: return loadWebp(src, err);
     default:      *err = src.len < 32 ? "Truncated header" : "Unknown file type"; return false;
   }
 }
@@ -4188,6 +4235,69 @@ static int zoomStep(int zoom, int dir) {
 
 static void aheadStart(int page);
 
+static int popup(const char *title, const char *note, const char *const *items, int n, bool *all);
+static bool popupPlain = false;      // popup() over a plain screen, not the browser
+static int jumpPage = 0;             // where PLAY_JUMP goes
+
+// Page picker for a comic. Returns 0..n-1, or -1 to stay.
+static int pageAsk(int page, int n) {
+  static const char *const names[] = {"-10", "-1", "+1", "+10", "OK", "Cancel"};
+  static const int8_t steps[] = {-10, -1, 1, 10};
+  int at = page, typed = 0, over = -1;
+  Repeat rv = {heldVertical(64), millis() + 350}, rh = {heldHorizontal(64), millis() + 350};
+  mouseFlush();
+  kbKey = 0;
+  bool dirty = true;
+  for (;;) {
+    if (dirty) {
+      const Canvas c = screenCv();
+      cvFill(c, 0, 0, SCR_W, SCR_H, T_BG);
+      cvFill(c, 0, 0, SCR_W, 24, T_BAR);
+      cvUtf8(c, 8, 4, "Jump to page", T_ACC, true);
+      char num[24];
+      snprintf(num, sizeof(num), "%d / %d", at + 1, n);
+      cvUtf8(c, (SCR_W - textW(num, true)) / 2, 90, num, C_WHITE, true);
+      for (int i = 0; i < 6; i++) {
+        cvFill(c, 10 + i * 50, 140, 48, 26, i == over ? T_SEL : T_BAR);
+        cvGlyphs(c, 34 + i * 50 - (int)strlen(names[i]) * 3, 148, names[i], T_TEXT);
+      }
+      cvGlyphs(c, 8, 214, "Left/Right: 1   Up/Down: 10   type a number", T_MUTED);
+      blit(0, SCR_H);
+      dirty = false;
+    }
+    const uint16_t k = pollInput();
+    int step = 0;
+    if (kbKey == K2_CHAR && kbText[0] >= '0' && kbText[0] <= '9' && !kbText[1]) {
+      typed = typed * 10 + kbText[0] - '0';
+      if (typed > n) typed = kbText[0] - '0';        // start a new number
+      if (typed >= 1 && typed <= n) { at = typed - 1; dirty = true; }
+    }
+    kbKey = 0;
+    if (k & (PAD_CIRCLE | PAD_SQUARE)) return -1;
+    if (k & PAD_CROSS) return at;
+    if (k & PAD_L1) step -= 10;
+    if (k & PAD_R1) step += 10;
+    step += repeatStep(rh, heldHorizontal(64), 350, 100);
+    step -= 10 * repeatStep(rv, heldVertical(64), 350, 150);
+    step += mouseWheel();
+    const bool moved = mouseMoved(), click = mouseClick();
+    const int x = mouseX() - 10, y = mouseY();
+    const int hit = x >= 0 && x < 300 && x % 50 < 48 && y >= 140 && y < 166 ? x / 50 : -1;
+    if ((moved || click) && hit != over) { over = hit; dirty = true; }
+    if (click && hit >= 0) {
+      if (hit == 4) return at;
+      if (hit == 5) return -1;
+      step += steps[hit];
+    }
+    if (step) {
+      at = constrain(at + step, 0, n - 1);
+      typed = 0;
+      dirty = true;
+    }
+    delay(5);
+  }
+}
+
 // Zoom and pan loop for the decoded picture. pages > 0 means a comic page:
 // R1 / L1 then stop at the first and last page. Frees the picture on return.
 // PLAY_STOP = back to the browser; PLAY_NEXT / PLAY_PREV = neighbouring one.
@@ -4198,15 +4308,50 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
   bool info = pages ? imgInfo : false, dirty = true, card = false;
   uint32_t lastPan = 0;
   PlayResult result = PLAY_STOP;
+  DoubleClick twice;
   mouseFlush();
+  menuAsked = false;
 
   for (;;) {
     uint16_t k = pollInput();
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
     mouseMoved();
-    if (mouseClick() && v.zoom == 1 && !card) {      // screen edges turn pages
-      if (mouseX() < 64) k |= PAD_L1;
-      else if (mouseX() >= SCR_W - 64) k |= PAD_R1;
+    if (mouseClick() && !card) {
+      if (v.zoom == 1 && mouseX() < 64) k |= PAD_L1;            // screen edges turn pages
+      else if (v.zoom == 1 && mouseX() >= SCR_W - 64) k |= PAD_R1;
+      else if (twice.press(mouseX(), mouseY(), millis())) {
+        v.zoom = v.zoom == 1 ? 2 : 1;
+        clampView(v);
+        dirty = true;
+      }
+    }
+    if (menuAsked) {                 // middle click, or Select+Square
+      enum { VM_INFO, VM_JUMP, VM_RESET, VM_CARD, VM_EXIT };
+      const char *items[5];
+      int ids[5], count = 0;
+      auto add = [&](int id, const char *label) { ids[count] = id; items[count++] = label; };
+      add(VM_INFO, "Toggle info strip");
+      if (pages) add(VM_JUMP, "Jump to page...");
+      add(VM_RESET, "Reset zoom (1x)");
+      add(VM_CARD, "Test card");
+      add(VM_EXIT, "Exit");
+      popupPlain = true;
+      const int c = popup(pages ? "Comic" : "Picture", name, items, count, nullptr);
+      popupPlain = false;
+      const int pick = c < 0 ? -1 : ids[c];
+      if (pick == VM_EXIT) break;
+      if (pick == VM_JUMP) {
+        const int to = pageAsk(page, pages);
+        if (to >= 0 && to != page) { jumpPage = to; result = PLAY_JUMP; break; }
+      }
+      if (pick == VM_INFO) { info = !info; card = false; }
+      if (pick == VM_RESET) { v.zoom = 1; clampView(v); card = false; }
+      if (pick == VM_CARD) card = !card;
+      menuAsked = false;
+      mouseFlush();
+      twice.cancel();
+      dirty = true;
+      continue;
     }
     if ((k & PAD_R1) && (!pages || page + 1 < pages)) { result = PLAY_NEXT; break; }
     if ((k & PAD_L1) && (!pages || page > 0)) { result = PLAY_PREV; break; }
@@ -4233,7 +4378,9 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
       dirty = true;
     }
     int dragX, dragY;
-    if (mouseDrag(dragX, dragY) && v.zoom > 1) {     // the picture follows the hand
+    const bool dragged = mouseDrag(dragX, dragY);
+    if (dragged && abs(dragX) + abs(dragY) > 4) twice.cancel();
+    if (dragged && v.zoom > 1) {                     // the picture follows the hand
       v.cx -= dragX / (imgFit() * v.zoom);
       v.cy -= dragY / (imgFit() * v.zoom);
       clampView(v);
@@ -4560,6 +4707,7 @@ static void showPages(const std::string &path, const char *name, ByteSrc &zip,
     if (r == PLAY_STOP) break;
     if (r == PLAY_NEXT) page++;
     if (r == PLAY_PREV) page--;
+    if (r == PLAY_JUMP) page = jumpPage;
   }
   aheadDrop();                       // before the caller closes the file
   aheadPages = nullptr;
@@ -4700,7 +4848,7 @@ static void htmlImage(TextDoc &d) {
   const int file = data ? -1 : zipFind(d.book->files, path);
   const char *p = path.c_str();
   htmlBreak(d, 1);
-  if (file >= 0 && kindOf(p) == K_IMG && !hasExt(p, ".gif") && !hasExt(p, ".webp") &&
+  if (file >= 0 && kindOf(p) == K_IMG && !hasExt(p, ".gif") &&
       d.book->images.size() < 2000) {
     if (d.outLen && (d.mem[d.outLen - 1] == HTML_HEADING || d.mem[d.outLen - 1] == HTML_CHAPTER))
       htmlOut(d, '\n');
@@ -7069,14 +7217,17 @@ static int popup(const char *title, const char *note, const char *const *items, 
   const int vis = min(n, 10);
   const int h = 40 + vis * 18 + (all ? 12 : 0), y = (SCR_H - h) / 2;
   const Canvas cv = screenCv();
-  composeBrowser();
-  // Blank whole rows behind the box, so no half letters show beside it.
-  int top = y - 4, bottom = y + h + 4;
-  const int listEnd = LIST_Y + ROWS * ROW_H;
-  top = top < LIST_Y ? 0 : LIST_Y + (top - LIST_Y) / ROW_H * ROW_H;
-  bottom = bottom >= listEnd ? SCR_H : LIST_Y + (bottom - LIST_Y + ROW_H - 1) / ROW_H * ROW_H;
-  if (gridOn()) { top = LIST_Y; bottom = listEnd; }  // no half cells beside the box
-  cvFill(cv, 0, top, SCR_W, bottom - top, T_BG);
+  if (popupPlain) cvFill(cv, 0, 0, SCR_W, SCR_H, T_BG);
+  else {
+    composeBrowser();
+    // Blank whole rows behind the box, so no half letters show beside it.
+    int top = y - 4, bottom = y + h + 4;
+    const int listEnd = LIST_Y + ROWS * ROW_H;
+    top = top < LIST_Y ? 0 : LIST_Y + (top - LIST_Y) / ROW_H * ROW_H;
+    bottom = bottom >= listEnd ? SCR_H : LIST_Y + (bottom - LIST_Y + ROW_H - 1) / ROW_H * ROW_H;
+    if (gridOn()) { top = LIST_Y; bottom = listEnd; }  // no half cells beside the box
+    cvFill(cv, 0, top, SCR_W, bottom - top, T_BG);
+  }
   cvFill(cv, 12, y, 296, h, T_ACC);
   cvFill(cv, 13, y + 1, 294, h - 2, T_BAR);
   cvUtf8(cv, 22, y + 3, fitText(title, 276, true, 0), T_TEXT, true);
@@ -7482,6 +7633,38 @@ static std::vector<std::string> promptKeys(bool caps) {
   return keys;
 }
 
+// One key of the on-screen keyboard. row == number of letter rows: the bottom
+// row. Returns the key's rectangle.
+static CurRect oskKey(const Canvas &c, const std::vector<std::string> &keys, bool caps, int row, int col,
+                      bool on) {
+  const int rows = (keys.size() + 9) / 10;
+  if (row < rows) {
+    const int i = row * 10 + col, kx = 5 + col * 31, ky = 64 + row * 24;
+    if (i >= (int)keys.size()) return {0, 0, 0, 0};
+    cvFill(c, kx, ky, 29, 22, on ? C_WHITE : T_SEL);
+    const std::string label = keys[i] == " " ? "SP" : keys[i];
+    cvUtf8(c, kx + (29 - textW(label, true)) / 2, ky + 2, label, on ? C_BLACK : C_WHITE, true);
+    return {kx, ky, 29, 22};
+  }
+  static const char *const fn[] = {"EN/AR", "Caps", "Bksp", "OK", "Cancel"};
+  const int kx = 5 + col * 62, ky = 64 + rows * 24 + 2;
+  cvFill(c, kx, ky, 60, 22, on ? C_WHITE : col == 1 && caps ? C_DKGRN : T_SEL);
+  cvUtf8(c, kx + (60 - textW(fn[col], false)) / 2, ky + 3, fn[col], on ? C_BLACK : C_WHITE, false);
+  return {kx, ky, 60, 22};
+}
+
+// Moves the highlight: only the two keys involved are sent to the panel.
+static void oskHover(const std::vector<std::string> &keys, bool caps, int row0, int col0, int row1,
+                     int col1) {
+  static uint16_t box[60 * 22];
+  for (int i = 0; i < 2; i++) {
+    const CurRect r = oskKey(screenCv(), keys, caps, i ? row1 : row0, i ? col1 : col0, i);
+    for (int y = 0; y < r.h; y++)
+      memcpy(box + y * r.w, fb[0] + (size_t)(r.y + y) * SCR_W + r.x, r.w * 2);
+    if (r.w) panelPush(r.x, r.y, box, r.w, r.h);
+  }
+}
+
 static void drawPrompt(const char *title, const std::string &text, size_t cur, bool osk,
                        bool caps, int row, int col) {
   const Canvas c = screenCv();
@@ -7516,20 +7699,9 @@ static void drawPrompt(const char *title, const std::string &text, size_t cur, b
   } else {
     const std::vector<std::string> keys = promptKeys(caps);
     const int n = keys.size(), rows = (n + 9) / 10;
-    for (int i = 0; i < n; i++) {
-      const int kx = 5 + (i % 10) * 31, ky = 64 + (i / 10) * 24;
-      const bool on = row == i / 10 && col == i % 10;
-      cvFill(c, kx, ky, 29, 22, on ? C_WHITE : T_SEL);
-      const std::string label = keys[i] == " " ? "SP" : keys[i];
-      cvUtf8(c, kx + (29 - textW(label, true)) / 2, ky + 2, label, on ? C_BLACK : C_WHITE, true);
-    }
-    const char *const fn[] = {"EN/AR", "Caps", "Bksp", "OK", "Cancel"};
-    for (int i = 0; i < 5; i++) {
-      const int kx = 5 + i * 62, ky = 64 + rows * 24 + 2;
-      const bool on = row == rows && col == i;
-      cvFill(c, kx, ky, 60, 22, on ? C_WHITE : i == 1 && caps ? C_DKGRN : T_SEL);
-      cvUtf8(c, kx + (60 - textW(fn[i], false)) / 2, ky + 3, fn[i], on ? C_BLACK : C_WHITE, false);
-    }
+    for (int i = 0; i < n; i++)
+      oskKey(c, keys, caps, i / 10, i % 10, row == i / 10 && col == i % 10);
+    for (int i = 0; i < 5; i++) oskKey(c, keys, caps, rows, i, row == rows && col == i);
     cvGlyphs(c, 4, 214, "Or just type on a PS/2 keyboard", C_GRAY);
     cvGlyphs(c, 2, 227, "[]:erase L1/R1:cursor TRI:EN/AR START:ok O:cancel", C_GRAY);
   }
@@ -7556,6 +7728,13 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
   while (ps2Next(e)) {}              // nothing typed earlier belongs here
   typing = true;
   startTapped = false;
+  std::vector<std::string> keys;     // built once per layout, not on every pass
+  int layout = -1;
+  auto keysNow = [&]() -> const std::vector<std::string> & {
+    const int want = (ps2Arabic ? 2 : 0) | (caps ? 1 : 0);
+    if (want != layout) { keys = promptKeys(caps); layout = want; }
+    return keys;
+  };
   for (;;) {
     if (dirty) { drawPrompt(title, text, cur, osk, caps, row, col); dirty = false; }
     if (driveOfPath(dir) == DRIVE_USB && storageUsbRemoved()) break;
@@ -7569,8 +7748,13 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
       if (click && !osk) {
         osk = dirty = true;
       } else if ((moved || click) && osk &&
-                 oskHit(mouseX(), mouseY(), promptKeys(caps).size(), r, c)) {
-        if (r != row || c != col) { row = r; col = c; dirty = true; }
+                 oskHit(mouseX(), mouseY(), keysNow().size(), r, c)) {
+        if (r != row || c != col) {
+          if (click || dirty) dirty = true;
+          else oskHover(keysNow(), caps, row, col, r, c);
+          row = r;
+          col = c;
+        }
         if (click) k |= PAD_CROSS;
       }
     }
@@ -7604,7 +7788,7 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
       if (!osk) {
         osk = true;                  // the first press only brings the keys up
       } else {
-        const std::vector<std::string> keys = promptKeys(caps);
+        const std::vector<std::string> &keys = keysNow();
         const int n = keys.size(), rows = (n + 9) / 10;
         if (v) {
           const bool fromFn = row == rows;
@@ -7623,7 +7807,7 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
       }
     }
     // the key grids differ in size between languages
-    const int count = promptKeys(caps).size(), rows = (count + 9) / 10;
+    const int count = keysNow().size(), rows = (count + 9) / 10;
     row = min(row, rows);
     col = min(col, (row == rows ? 5 : min(10, count - row * 10)) - 1);
 

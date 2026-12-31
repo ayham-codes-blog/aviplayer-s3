@@ -19,14 +19,15 @@ struct MouseEvent {
 };
 
 // ----------------------------------------------- cursor box, wheel, seek bar
-#define CUR_BOX 16                   // saved patch and drawn arrow, at most
+#define CUR_W 10                     // arrow, and the patch saved under it
+#define CUR_H 12
 #define MS_SPIKE 64                  // largest believable counts in one packet
 struct CurRect { int x, y, w, h; };  // patch and arrow rows are `w` pixels apart
 
 static inline CurRect curRectAt(int x, int y, int sw, int sh) {
   x = x < 0 ? 0 : x >= sw ? sw - 1 : x;
   y = y < 0 ? 0 : y >= sh ? sh - 1 : y;
-  return {x, y, sw - x < CUR_BOX ? sw - x : CUR_BOX, sh - y < CUR_BOX ? sh - y : CUR_BOX};
+  return {x, y, sw - x < CUR_W ? sw - x : CUR_W, sh - y < CUR_H ? sh - y : CUR_H};
 }
 static inline void curGrab(uint16_t *patch, const uint16_t *screen, int sw, const CurRect &r) {
   for (int row = 0; row < r.h; row++)
@@ -40,6 +41,23 @@ static inline int wheelStep(int sel, int wheel, int rows, int n) {
 static inline bool onSeekBar(int x, int y, int sh) {
   return x >= 4 && x <= 315 && y >= sh - 9 && y < sh;
 }
+
+// Second left press close to the first, in time and place.
+struct DoubleClick {
+  uint32_t at = 0;
+  int x = 0, y = 0;
+  bool press(int px, int py, uint32_t ms) {
+    if (at && ms - at <= 450 && px - x <= 6 && x - px <= 6 && py - y <= 6 && y - py <= 6) {
+      at = 0;
+      return true;
+    }
+    at = ms | 1;
+    x = px;
+    y = py;
+    return false;
+  }
+  void cancel() { at = 0; }
+};
 
 // ------------------------------------------------------------- packet parser
 struct Ps2MouseParser {
