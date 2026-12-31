@@ -46,5 +46,7 @@ FsResult fsPaste(const std::string &src, const std::string &dstDir, bool move,
 FsResult fsDelete(const std::string &path, FsJob &job);
 // renames in place; also handles a change of letter case only
 FsResult fsRename(const std::string &path, const std::string &name, FsJob &job);
+// creates a text file through a temporary one, fsync and ~old, like a copy
+FsResult fsWriteText(const std::string &path, const std::string &data);
 std::string fsNextFolderName(const std::string &dir);   // "Folder_NN" not in use
 FsResult fsNewFolder(const std::string &dir, const std::string &name);

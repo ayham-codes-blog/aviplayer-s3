@@ -338,6 +338,29 @@ static FsResult copyFile(const std::string &src, const std::string &dst,
   return r;
 }
 
+FsResult fsWriteText(const std::string &path, const std::string &data) {
+  if (path.size() > FS_PATH_LEN) return FS_LIMIT;
+  const std::string dir = path.substr(0, path.rfind('/'));
+  const std::string tmp = spareName(dir, "copy");
+  if (tmp.empty()) return FS_LIMIT;
+  const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+  if (out < 0) return failure(tmp);
+  FsResult r = FS_OK;
+  for (size_t at = 0; at < data.size() && r == FS_OK;) {
+    errno = 0;
+    const ssize_t put = ::write(out, data.data() + at, data.size() - at);
+    if (put > 0) { at += put; continue; }
+    if (!errno) errno = ENOSPC;
+    r = failure(tmp);
+  }
+  if (r == FS_OK && fsync(out)) r = failure(tmp);
+  if (::close(out) && r == FS_OK) r = failure(tmp);
+  FsJob job = {};
+  if (r == FS_OK) r = takeName(tmp, path, dir, job);
+  if (r != FS_OK) unlink(tmp.c_str());
+  return r;
+}
+
 // A folder was renamed in one step: report every file now inside it.
 static void reportMoved(const std::string &from, const std::string &to, FsJob &job, int depth) {
   struct stat st;
