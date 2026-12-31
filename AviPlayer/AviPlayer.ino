@@ -52,6 +52,7 @@
 #include "Font6x12.h"
 #include "FontArabic.h"
 #include "Ps2Kbd.h"
+#include "Ps2Mouse.h"
 #include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
 #include "AviMp3.h"               // MP3 audio inside .avi
 
@@ -119,6 +120,12 @@
 #define VIZ_BARS       28
 #define VIZ_Y          162
 #define VIZ_H          46
+#define CUR_W          11                      // mouse arrow
+#define CUR_H          16
+#define CUR_HIDE_MS    3000
+#define HUD_BTN_X      232                     // "Bookmarks" button in the overlay
+#define HUD_BTN_W      58
+#define FIND_DEPTH     8                       // folder levels a search walks
 
 #define C_BLACK  0x0000
 #define C_WHITE  0xFFFF
@@ -180,6 +187,7 @@ struct Hud {
   uint16_t fill;                     // progress, 0..312
   bool scrub;                        // bottom strip is the seek bar
   uint16_t mark;                     // seek target, 0..312
+  bool btn;                          // mouse around: show the Bookmarks button
 };
 struct Shot {
   int fb;                            // -1 = redraw the HUD text only
@@ -575,6 +583,197 @@ static void saveLive() {
   ringPut(n);
 }
 
+// ------------------------------------------------------------ mouse, cursor
+// The cursor is composited into whatever is pushed to the panel and removed
+// from the buffer again. `shadow` holds what is on the panel without it, so a
+// move over a still picture only repaints the few rows involved.
+static int mouseHX = SCR_W, mouseHY = SCR_H;         // half pixels
+static bool curShown = false, curStale = false;
+static uint32_t curMovedAt = 0;
+static int curL = 0, curT = 0, curR = 0, curB = 0;   // panel area that may show it
+static uint16_t *shadow = nullptr;
+static bool shadowOk = false;
+static bool mMoved = false, mLeft = false, mRight = false, mMiddle = false, mHeld = false;
+static int mWheel = 0, mDragX = 0, mDragY = 0;
+
+static int mouseX() { return mouseHX / 2; }
+static int mouseY() { return mouseHY / 2; }
+
+// X outline, o fill, . see-through
+static const char *const CUR_SHAPE[CUR_H] = {
+    "X..........", "XX.........", "XoX........", "XooX.......", "XoooX......", "XooooX.....",
+    "XoooooX....", "XooooooX...", "XoooooooX..", "XooooooooX.", "XoooooXXXXX", "XooXooX....",
+    "XoX.XooX...", "XX..XooX...", "X....XooX..", ".....XXXX.."};
+
+// Draws the arrow's part of panel row y into line[0..w), which starts at x.
+static void curRow(uint16_t *line, int x, int y, int w) {
+  const int r = y - mouseY();
+  if (r < 0 || r >= CUR_H) return;
+  for (int c = 0; c < CUR_W; c++) {
+    const int at = mouseX() + c - x;
+    if (at >= 0 && at < w && CUR_SHAPE[r][c] != '.') line[at] = CUR_SHAPE[r][c] == 'X' ? 0x0000 : 0xFFFF;
+  }
+}
+
+static void curCover(int x0, int y0, int x1, int y1) {
+  if (curR <= curL) { curL = x0; curT = y0; curR = x1; curB = y1; return; }
+  curL = min(curL, x0); curT = min(curT, y0);
+  curR = max(curR, x1); curB = max(curB, y1);
+}
+
+static void panelPush(int x, int y, uint16_t *px, int w, int h) {
+  if (!ps2mAlive()) {
+    shadowOk = false;
+    gfx->draw16bitRGBBitmap(x, y, px, w, h);
+    return;
+  }
+  if (shadow) {
+    for (int r = 0; r < h; r++)
+      memcpy(shadow + (size_t)(y + r) * SCR_W + x, px + (size_t)r * w, w * 2);
+    if (w == SCR_W && h == SCR_H) shadowOk = true;
+  }
+  const int cx = mouseX(), cy = mouseY();
+  const int x0 = max(cx, x), x1 = min(cx + CUR_W, x + w), y0 = max(cy, y), y1 = min(cy + CUR_H, y + h);
+  const bool hit = curShown && x0 < x1 && y0 < y1;
+  uint16_t under[CUR_H][CUR_W];
+  if (hit) {
+    for (int r = y0; r < y1; r++) {
+      uint16_t *line = px + (size_t)(r - y) * w + (x0 - x);
+      memcpy(under[r - y0], line, (x1 - x0) * 2);
+      curRow(line, x0, r, x1 - x0);
+    }
+    curCover(x0, y0, x1, y1);
+  }
+  gfx->draw16bitRGBBitmap(x, y, px, w, h);
+  if (hit)
+    for (int r = y0; r < y1; r++)
+      memcpy(px + (size_t)(r - y) * w + (x0 - x), under[r - y0], (x1 - x0) * 2);
+}
+
+static void screenFill(uint16_t color) {
+  gfx->fillScreen(color);
+  if (!shadow || !ps2mAlive()) return;
+  std::fill_n(shadow, (size_t)SCR_W * SCR_H, color);
+  shadowOk = true;
+}
+
+// Moves or removes the arrow over an unchanged screen. Only while the display
+// task is idle: both use the panel.
+static void curRefresh() {
+  if (!curStale || !shadow || !shadowOk || shotsDone != shotsSent) return;
+  curStale = false;
+  if (curShown) curCover(mouseX(), mouseY(), min(SCR_W, mouseX() + CUR_W), min(SCR_H, mouseY() + CUR_H));
+  uint16_t line[SCR_W];
+  for (int y = curT; y < curB && curR > curL; y++) {
+    memcpy(line, shadow + (size_t)y * SCR_W + curL, (curR - curL) * 2);
+    if (curShown) curRow(line, curL, y, curR - curL);
+    gfx->draw16bitRGBBitmap(curL, y, line, curR - curL, 1);
+  }
+  curL = curR = curT = curB = 0;
+  if (curShown) curCover(mouseX(), mouseY(), min(SCR_W, mouseX() + CUR_W), min(SCR_H, mouseY() + CUR_H));
+}
+
+static void mouseUpdate() {
+  static uint8_t buttons = 0;
+  MouseEvent e;
+  for (int n = 0; n < 32 && ps2mPoll(e); n++) {
+    const int x = mouseX(), y = mouseY();
+    ps2mMove(mouseHX, e.dx, SCR_W);
+    ps2mMove(mouseHY, e.dy, SCR_H);
+    const uint8_t pressed = e.buttons & ~buttons;
+    if (mouseX() != x || mouseY() != y) {
+      mMoved = true;
+      if (buttons & e.buttons & 1) { mDragX += mouseX() - x; mDragY += mouseY() - y; }
+    }
+    if (pressed & 1) mLeft = true;
+    if (pressed & 2) mRight = true;
+    if (pressed & 4) mMiddle = true;
+    mWheel += e.wheel;
+    if (e.dx || e.dy || e.wheel || pressed) {
+      curShown = curStale = true;
+      curMovedAt = millis();
+    }
+    buttons = e.buttons;
+    mHeld = buttons & 1;
+  }
+  if (msFoundKeyboard) {             // a keyboard is on the mouse port: give it back
+    msFoundKeyboard = false;
+    ps2Listen(PS2_MOUSE_PORT);
+  }
+  if (!ps2mAlive()) { curShown = false; mHeld = false; buttons = 0; }
+  if (curShown && !mHeld && millis() - curMovedAt > CUR_HIDE_MS) {
+    curShown = false;
+    curStale = true;
+  }
+  curRefresh();
+}
+
+// Each of these hands an event over once.
+static bool mouseMoved() { const bool v = mMoved; mMoved = false; return v; }
+static bool mouseClick() { const bool v = mLeft; mLeft = false; return v; }
+static int mouseWheel() { const int v = mWheel; mWheel = 0; return v; }
+static bool mouseDrag(int &dx, int &dy) {
+  dx = mDragX; dy = mDragY;
+  mDragX = mDragY = 0;
+  return dx || dy;
+}
+static void mouseFlush() { mMoved = mLeft = false; mWheel = mDragX = mDragY = 0; }
+static void mouseHide() { if (curShown) { curShown = false; curStale = true; } }
+static void mouseKeep() {
+  if (!ps2mAlive()) return;
+  if (!curShown) curShown = curStale = true;
+  curMovedAt = millis();
+}
+
+// ----------------------------------------------------------------- hit tests
+// Row of a paged list under the pointer, or -1.
+static int listHit(int x, int y, int first, int n) {
+  if (x < 1 || x >= SCR_W - 1 || y < LIST_Y || y >= LIST_Y + ROWS * ROW_H) return -1;
+  const int i = first + (y - LIST_Y) / ROW_H;
+  return i < n ? i : -1;
+}
+
+// Entry under the pointer on the browser screen, or -1.
+static int browserHit(int x, int y, int n, bool root, bool grid, int sel) {
+  int i = -1;
+  if (root) {
+    const int at = y - (LIST_Y + 4);
+    if (x >= 2 && x < 318 && at >= 0 && at % (DRIVE_H + 6) < DRIVE_H) i = at / (DRIVE_H + 6);
+  } else if (grid) {
+    if (x >= 2 && x < 317 && y >= LIST_Y && y < LIST_Y + 2 * GRID_H)
+      i = sel / GRID_PER * GRID_PER + (y - LIST_Y) / GRID_H * 3 + (x - 2) / 105;
+  } else if (x < 317) {
+    return listHit(x, y, sel / ROWS * ROWS, n);
+  }
+  return i < n ? i : -1;
+}
+
+// Row of a popup whose box starts at y and shows `vis` rows from `skip`.
+static int popupHit(int x, int y, int top, int skip, int vis) {
+  const int at = y - (top + 38);
+  return x >= 18 && x < 302 && at >= 0 && at < vis * 18 ? skip + at / 18 : -1;
+}
+
+// On-screen keyboard with n character keys. col is 0..4 on the bottom row.
+static bool oskHit(int x, int y, int n, int &row, int &col) {
+  const int rows = (n + 9) / 10, fnY = 64 + rows * 24 + 2;
+  if (x < 5) return false;
+  if (y >= fnY && y < fnY + 22) {
+    col = (x - 5) / 62;
+    row = rows;
+    return col < 5 && (x - 5) % 62 < 60;
+  }
+  if (y < 64 || (y - 64) / 24 >= rows || (y - 64) % 24 >= 22 || (x - 5) % 31 >= 29) return false;
+  row = (y - 64) / 24;
+  col = (x - 5) / 31;
+  return col < 10 && row * 10 + col < n;
+}
+
+// Time under the pointer on the 312 px seek bar.
+static uint32_t barMs(int x, uint32_t durMs) {
+  return (uint32_t)((uint64_t)constrain(x - 4, 0, 312) * durMs / 312);
+}
+
 // ------------------------------------------------------------------- input
 static bool writing = false;         // a file action is running
 static bool menuWanted = false;      // boot menu asked for while writing
@@ -587,6 +786,7 @@ static bool typing = false;          // a name prompt reads the keyboard itself
 static bool namePrompt(const char *title, const std::string &dir, const std::string &original,
                        std::string &name);
 static bool menuAsked = false;       // Select+Square: player / reader menu
+static bool searchAsked = false;     // Ctrl+F in the browser
 static bool markAsked = false;       // B key: bookmarks
 static bool vizAsked = false;        // F key: spectrum on / off
 static bool vizOn = true;
@@ -651,6 +851,7 @@ static void backToMenu() {
 static uint16_t pollInput() {
   static uint16_t prev = 0;
   static uint32_t lastRead = 0, downAt = 0;
+  mouseUpdate();
   if (millis() - lastRead < 12) return 0;
   lastRead = millis();
 
@@ -674,6 +875,11 @@ static uint16_t pollInput() {
   rawAt = millis();
   uint16_t kbHeld = 0, kbTap = 0;
   if (!typing) kbPoll(kbHeld, kbTap);
+  if (mRight) { mRight = false; tap |= PAD_CIRCLE; }   // right button = back / cancel
+  if (mMiddle) { mMiddle = false; menuAsked = true; }
+  if (!typing && kbKey == K2_CHAR && (ps2Held(0x14) || ps2Held(0x114)) &&
+      (!strcmp(kbText, "f") || !strcmp(kbText, "F") || !strcmp(kbText, "ب")))
+    searchAsked = true;
   if (!typing && kbKey == K2_CHAR &&
       (!strcmp(kbText, "v") || !strcmp(kbText, "V") || !strcmp(kbText, "ر")))
     picAsked = true;
@@ -839,13 +1045,38 @@ static void transportKeys(uint16_t &k, uint32_t posMs, uint32_t durMs) {
   k &= ~(PAD_LEFT | PAD_RIGHT | PAD_L1 | PAD_R1 | PAD_CROSS | PAD_START | PAD_CIRCLE | PAD_SQUARE);
 }
 
+// Mouse in a player; call before transportKeys(). Left: pause, or commit the
+// seek bar; on the progress bar it opens that bar. Wheel: volume.
+static void playerMouse(uint16_t &k, uint32_t durMs) {
+  const bool moved = mouseMoved(), overlay = hudWanted();
+  if (moved && !hudPersist) hudUntil = millis() + HUD_MS;
+  if (scrubOn) {
+    mouseKeep();
+    if (moved && durMs) scrubMs = barMs(mouseX(), durMs);
+  }
+  if (mouseClick()) {
+    const int x = mouseX(), y = mouseY();
+    if (scrubOn) k |= PAD_CROSS;
+    else if (overlay && y < 15 && x >= HUD_BTN_X && x < HUD_BTN_X + HUD_BTN_W) menuAsked = true;
+    else if (overlay && y >= SCR_H - OV_BOT) scrubAsked = true;
+    else k |= PAD_CROSS;
+  }
+  const int wheel = mouseWheel();
+  if (wheel) {
+    muted = false;
+    volumePct = constrain(volumePct - wheel * VOL_STEP, 0, VOL_MAX);
+    if (!hudPersist) hudUntil = millis() + HUD_MS;
+  }
+}
+
 // ------------------------------------------------------------------ screen
 static void message(const char *a, const char *b = "") {
-  gfx->fillScreen(T_BG);
+  screenFill(T_BG);
   gfx->setTextColor(T_TEXT);
   gfx->setTextSize(2);
   gfx->setCursor(10, 90);  gfx->print(a);
   gfx->setCursor(10, 130); gfx->print(b);
+  shadowOk = false;                  // the text is not in the shadow
 }
 
 static void fatal(const char *why) {
@@ -891,6 +1122,7 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   }
   h.on = on;
   if (!on) return h;
+  h.btn = curShown;
   static const char *const modes[] = {"ONCE", "REPEAT 1"};
   const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x"
                     : speedPct == 75 ? "0.75x" : speedPct == 50 ? "0.5x" : "1.0x";
@@ -923,7 +1155,7 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
 }
 
 static bool sameHud(const Hud &a, const Hud &b) {
-  return a.on == b.on && a.scrub == b.scrub && a.mark == b.mark && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
+  return a.on == b.on && a.btn == b.btn && a.scrub == b.scrub && a.mark == b.mark && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
          !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
@@ -1138,7 +1370,7 @@ static Canvas screenCv() { return {fb[0], 0, 0, SCR_W, SCR_H}; }
 
 // Copies whole screen lines of fb[0] to the panel in one transfer.
 static void blit(int y, int h) {
-  gfx->draw16bitRGBBitmap(0, y, fb[0] + (size_t)y * SCR_W, SCR_W, h);
+  panelPush(0, y, fb[0] + (size_t)y * SCR_W, SCR_W, h);
 }
 
 static void cvUtf8(const Canvas &c, int x, int y, const std::string &s, uint16_t color, bool big);
@@ -1166,6 +1398,10 @@ static void hudCompose(const Canvas &c, const Hud &h) {
     cvUtf8(c, 4, 0, h.l1, C_WHITE, false);
   }
   cvText(c, SCR_W - 4 - (int)strlen(h.src) * FONT_W, 2, h.src);
+  if (h.btn) {
+    cvFill(c, HUD_BTN_X, 1, HUD_BTN_W, 13, T_SEL);
+    cvGlyphs(c, HUD_BTN_X + 2, 2, "Bookmarks", T_TEXT);
+  }
   cvText(c, 4, 17, h.l2);
   cvText(c, 4, by + 2, h.t1);
   cvFill(c, 4, by + 18, h.fill, 3, T_ACC);           // thin 3 px progress bar
@@ -1200,10 +1436,10 @@ static void stripOutside(int y0, const Shot &s) {
     const int y = y0 + r;
     uint16_t *row = stripBuf + (size_t)r * SCR_W;
     if (y < s.y || y >= s.y + (int)s.h) {
-      gfx->draw16bitRGBBitmap(0, y, row, SCR_W, 1);
+      panelPush(0, y, row, SCR_W, 1);
     } else {
-      if (s.x > 0) gfx->draw16bitRGBBitmap(0, y, row, s.x, 1);
-      if (right < SCR_W) gfx->draw16bitRGBBitmap(right, y, row + right, SCR_W - right, 1);
+      if (s.x > 0) panelPush(0, y, row, s.x, 1);
+      if (right < SCR_W) panelPush(right, y, row + right, SCR_W - right, 1);
     }
   }
 }
@@ -1393,7 +1629,7 @@ static void displayTask(void *) {
       saveUnder(px, s);
       if (s.hud.on) hudCompose({px, s.x, s.y, s.w, s.h}, s.hud);
       // RGB565 little-endian, row stride = decoded width * 2
-      gfx->draw16bitRGBBitmap(s.x, s.y, px, s.w, s.h);
+      panelPush(s.x, s.y, px, s.w, s.h);
       xQueueSend(fbFreeQ, &s.fb, portMAX_DELAY);
       // letterbox / pillarbox parts of the strips: only when the text changes
       if ((s.w < SCR_W || s.h < SCR_H) && changed && (s.hud.on || drawn.on))
@@ -1401,7 +1637,7 @@ static void displayTask(void *) {
     } else if (changed && (s.hud.on || drawn.on)) {   // paused or audio only
       for (int i = 0; i < 2; i++) {
         const int y0 = stripRender(i, s.hud);
-        gfx->draw16bitRGBBitmap(0, y0, stripBuf, SCR_W, OV_H);
+        panelPush(0, y0, stripBuf, SCR_W, OV_H);
       }
     }
     drawn = s.hud;
@@ -1493,13 +1729,17 @@ static void readerTask(void *) {
 // ------------------------------------------------------------- list screen
 // A full-screen scrolling list. Returns the button that ended it: Cross,
 // Circle, Square (also Del), Triangle (also F2), L1 or R1.
+// `tags` puts small buttons on rows tagFrom..tagTo-1 for the mouse: E edit,
+// X delete, ^ v move.
 static uint16_t listPick(const char *title, const std::vector<std::string> &rows, int &at,
-                         const char *hint) {
+                         const char *hint, const char *tags = "", int tagFrom = 0, int tagTo = 0) {
   const Canvas c = screenCv();
   const int n = rows.size();
   at = constrain(at, 0, max(0, n - 1));
   Repeat r = {heldVertical(64), millis() + 350};
   bool dirty = true;
+  const int tagN = strlen(tags), tagX = 316 - 22 * tagN;
+  mouseFlush();
   for (;;) {
     if (dirty) {
       cvFill(c, 0, 0, SCR_W, SCR_H, T_BG);
@@ -1513,7 +1753,13 @@ static uint16_t listPick(const char *title, const std::vector<std::string> &rows
           cvFill(c, 1, y, SCR_W - 2, ROW_H, T_SEL);
           cvFill(c, 1, y + 2, 3, ROW_H - 4, T_ACC);
         }
-        cvUtf8(c, 8, y, fitText(rows[i], 304, true, 6), T_TEXT, true);
+        const bool tagged = tagN && ps2mAlive() && i >= tagFrom && i < tagTo;
+        cvUtf8(c, 8, y, fitText(rows[i], tagged ? tagX - 12 : 304, true, 6), T_TEXT, true);
+        for (int j = 0; tagged && j < tagN; j++) {
+          const char t[2] = {tags[j], 0};
+          cvFill(c, tagX + 22 * j + 1, y + 2, 20, ROW_H - 4, T_BAR);
+          cvGlyphs(c, tagX + 22 * j + 8, y + 3, t, T_ACC);
+        }
       }
       if (!n) cvGlyphs(c, 8, 30, "(empty)", T_MUTED);
       cvGlyphs(c, 4, 226, hint, T_MUTED);
@@ -1525,6 +1771,17 @@ static uint16_t listPick(const char *title, const std::vector<std::string> &rows
     if (kbKey == K2_F2) k |= PAD_TRIANGLE;
     kbKey = 0;
     startTapped = false;
+    const int under = listHit(mouseX(), mouseY(), at / ROWS * ROWS, n);
+    if (mouseMoved() && under >= 0 && under != at) { at = under; dirty = true; }
+    const int wheel = mouseWheel();
+    if (wheel && n) { at = constrain(at + wheel * ROWS, 0, n - 1); dirty = true; }
+    if (mouseClick() && under >= 0) {
+      at = under;
+      const int j = (mouseX() - tagX) / 22;
+      if (tagN && at >= tagFrom && at < tagTo && mouseX() >= tagX && j < tagN)
+        return tags[j] == 'E' ? PAD_TRIANGLE : tags[j] == 'X' ? PAD_SQUARE : tags[j] == '^' ? PAD_L1 : PAD_R1;
+      return PAD_CROSS;
+    }
     for (const uint16_t b : {PAD_CIRCLE, PAD_CROSS, PAD_SQUARE, PAD_TRIANGLE, PAD_L1, PAD_R1})
       if (k & b) return b;
     const int step = repeatStep(r, heldVertical(64), 350, 100);
@@ -1569,7 +1826,8 @@ static int64_t markScreen(uint64_t key, uint32_t here, bool text, bool viz) {
     std::vector<std::string> rows = {"+ Add bookmark: " + where(here)};
     if (viz) rows.push_back(vizOn ? "Spectrum: ON" : "Spectrum: OFF");
     for (uint32_t i = 0; i < s.n; i++) rows.push_back(where(s.m[i].pos) + "  " + s.m[i].note);
-    const uint16_t k = listPick("Bookmarks", rows, at, "X:add/jump TRI:note []:delete O:close");
+    const uint16_t k = listPick("Bookmarks", rows, at, "X:add/jump TRI:note []:delete O:close",
+                                "EX", base, base + s.n);
     if (k == PAD_CIRCLE) break;
     if (at == 0) {
       if (k != PAD_CROSS) continue;
@@ -1749,6 +2007,8 @@ static void startRequests() {
   scrubTo = loopA = loopB = -1;
   abKey = 0;
   menuAsked = markAsked = vizAsked = false;
+  mouseFlush();
+  mouseHide();
   memset(vizBar, 0, sizeof(vizBar));
   memset(vizPeak, 0, sizeof(vizPeak));
 }
@@ -1856,7 +2116,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   const char *src = sourceOf(path);
   startRequests();
   videoActive = true;
-  gfx->fillScreen(C_BLACK);
+  screenFill(C_BLACK);
 
   const uint64_t key = resumeKey(path, fileSizeOf(path));
   const ResumeEntry *saved = ringFind(key);
@@ -1881,6 +2141,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
 
   while (!stopRequested && !skipDelta) {
     uint16_t k = pollInput();
+    playerMouse(k, durMs);
     transportKeys(k, posMs, durMs);
     playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
@@ -1893,7 +2154,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
       const int64_t to = markScreen(key, posMs, false, false);
       audioPaused = paused;
       if (to >= 0) scrubTo = to;
-      gfx->fillScreen(C_BLACK);
+      screenFill(C_BLACK);
       fresh = redraw = true;
       stepTo = -1;
       stepDir = 0;
@@ -2087,6 +2348,7 @@ static PlayResult playWav(const std::string &path, const char *name) {
                        (uint64_t)audioConsumed * 1000 / info.rate);
     live.a = posMs;
     uint16_t k = pollInput();
+    playerMouse(k, durMs);
     transportKeys(k, posMs, durMs);
     playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
@@ -2411,6 +2673,7 @@ static PlayResult playMp3(const std::string &path, const char *name) {
     live.b = posMs > durMs ? posMs + 6000 : durMs;   // estimated length too short
     uint16_t k = pollInput();
     if (k & PAD_L3) { overlay = !overlay; k &= ~PAD_L3; }
+    playerMouse(k, durMs);
     transportKeys(k, posMs, durMs);
     playbackKeys(k);
     if (usbLost(path)) stopRequested = true;
@@ -2593,7 +2856,8 @@ static bool decodeCancelled() {
   if (decodeBackground) return aheadCancel;      // no input on that task
   const uint16_t k = pollInput();
   keptKeys |= k;
-  return k & (decodeYields ? 0xFFFF : PAD_CIRCLE | PAD_SQUARE);
+  if (decodeYields) return k || mLeft || mWheel;
+  return k & (PAD_CIRCLE | PAD_SQUARE);
 }
 
 // Hands the decoded picture over; imgBuf is free for the next decode.
@@ -3531,6 +3795,8 @@ static UINT jpgOut(JDEC *jd, void *bitmap, JRECT *r) {
 }
 
 // On failure *err says why; *err == nullptr means the user cancelled.
+static int jpgFitW = 0, jpgFitH = 0;    // thumbnails: decode no larger than needed
+
 static bool loadJpeg(ByteSrc &in, const char **err) {
   static char why[40];
   const PicInfo &p = picInfo;
@@ -3552,7 +3818,9 @@ static bool loadJpeg(ByteSrc &in, const char **err) {
   bool ok = false, retry = true;
   if (jd_prepare(&jd, jpgIn, pool, JPG_POOL, &src) == JDR_OK) {      // header only
     int scale = 0;                   // smallest shrink that fits 1600x1200
-    while (scale < 3 && ((jd.width >> scale) > IMG_MAX_W || (jd.height >> scale) > IMG_MAX_H))
+    while (scale < 3 && ((jd.width >> scale) > IMG_MAX_W || (jd.height >> scale) > IMG_MAX_H ||
+                         (jpgFitW && ((int)(jd.width >> (scale + 1)) >= jpgFitW ||
+                                      (int)(jd.height >> (scale + 1)) >= jpgFitH))))
       scale++;
     imgFullW = jd.width;
     imgFullH = jd.height;
@@ -3696,7 +3964,11 @@ static uint16_t *coverLoad(const char *path, int mw, int mh, int &w, int &h) {
       size <= (uint32_t)len - at) {
     ByteSrc src = {fd, nullptr, at, size, 0};
     const char *err = "";
-    if (loadPicture(src, &err)) {
+    jpgFitW = mw;
+    jpgFitH = mh;
+    const bool ok = loadPicture(src, &err);
+    jpgFitW = jpgFitH = 0;
+    if (ok) {
       px = shrinkPic(imgBuf, imgW, imgH, mw, mh, w, h);
       imgFree();
     }
@@ -3805,7 +4077,7 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
     }
     cvText(c, textX, SCR_H - INFO_H + 1, line);
   }
-  gfx->draw16bitRGBBitmap(0, 0, o, 320, 240);
+  panelPush(0, 0, o, 320, 240);
 }
 
 // Hand-written RGB565 values sent the same way as video. If this looks wrong,
@@ -3833,7 +4105,8 @@ static void testCard() {
                                   : "Panel setup: NEW (gamma table)");
   cvText(c, 4, 226, "CROSS: old/new   TRIANGLE: back to photo");
 #endif
-  gfx->draw16bitRGBBitmap(0, 0, o, SCR_W, SCR_H);
+  panelPush(0, 0, o, SCR_W, SCR_H);
+  shadowOk = false;
 }
 
 static void switchPanelSetup() {
@@ -3873,10 +4146,16 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
   bool info = pages ? imgInfo : false, dirty = true, card = false;
   uint32_t lastPan = 0;
   PlayResult result = PLAY_STOP;
+  mouseFlush();
 
   for (;;) {
     uint16_t k = pollInput();
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
+    mouseMoved();
+    if (mouseClick() && v.zoom == 1 && !card) {      // screen edges turn pages
+      if (mouseX() < 64) k |= PAD_L1;
+      else if (mouseX() >= SCR_W - 64) k |= PAD_R1;
+    }
     if ((k & PAD_R1) && (!pages || page + 1 < pages)) { result = PLAY_NEXT; break; }
     if ((k & PAD_L1) && (!pages || page > 0)) { result = PLAY_PREV; break; }
     if (k & PAD_TRIANGLE) { card = !card; dirty = true; }
@@ -3890,6 +4169,21 @@ static PlayResult imgShow(const std::string &path, const char *name, int page, i
     const int dz = k & (PAD_CROSS | PAD_R2) ? 1 : k & PAD_L2 ? -1 : 0;
     if (dz && zoomStep(v.zoom, dz) != v.zoom) {
       v.zoom = zoomStep(v.zoom, dz);   // the centre stays where it is
+      clampView(v);
+      dirty = true;
+    }
+
+    for (int wheel = mouseWheel(); wheel; wheel += wheel < 0 ? 1 : -1) {
+      const int z = zoomStep(v.zoom, wheel < 0 ? 1 : -1);
+      if (z == v.zoom) continue;
+      v.zoom = z;
+      clampView(v);
+      dirty = true;
+    }
+    int dragX, dragY;
+    if (mouseDrag(dragX, dragY) && v.zoom > 1) {     // the picture follows the hand
+      v.cx -= dragX / (imgFit() * v.zoom);
+      v.cy -= dragY / (imgFit() * v.zoom);
       clampView(v);
       dirty = true;
     }
@@ -4928,6 +5222,7 @@ static const uint16_t *thumbGet(TextDoc &d, int n) {
   gfx->fillRect(0, SCR_H - 12, 110, 12, C_NAVY);
   gfx->setCursor(4, SCR_H - 10);
   gfx->print("Loading image...");
+  shadowOk = false;
   ByteSrc zip = {d.fd, nullptr, 0, d.bytes, 0};
   const char *err = "";
   if (!cbzLoad(zip, d.book->files[im.file], &err)) {
@@ -5127,6 +5422,8 @@ static int txtArea() { return txtBars ? 204 : SCR_H - 4; }
 
 // Draws one page into fb[0] and sends it in one transfer (no flicker).
 // Returns how far the widest visible line can be scrolled sideways.
+static int txtImgX, txtImgY, txtImgW, txtImgH;     // the outlined picture
+
 static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name) {
   //                                   dark     green    paper
   static const uint16_t bgs[]   = {C_BLACK, C_BLACK, 0xFF9B};
@@ -5157,6 +5454,7 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
         const uint16_t *px = thumbGet(d, img);
         if (txtShownImage < 0) {       // the one Cross opens
           txtShownImage = img;
+          txtImgX = x; txtImgY = iy; txtImgW = im.w; txtImgH = im.h;
           cvFill(c, x - 3, iy - 3, im.w + 6, im.h + 6, T_ACC);
           cvFill(c, x - 1, iy - 1, im.w + 2, im.h + 2, bg);
         }
@@ -5227,8 +5525,13 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
     txtSizeText(bytes, sizeof(bytes), d.bytes);
     snprintf(size, sizeof(size), "%c  %s", "SML"[txtSize], bytes);
     cvFill(c, 0, 0, SCR_W, 16, C_NAVY);
-    cvUtf8(c, 4, 0, fitText(name, 310 - (int)strlen(size) * FONT_W - 8, false, 6), C_WHITE, false);
-    cvGlyphs(c, SCR_W - 4 - (int)strlen(size) * FONT_W, 2, size, C_WHITE);
+    const int menu = ps2mAlive() ? 42 : 0;             // room for the Menu button
+    cvUtf8(c, 4, 0, fitText(name, 302 - menu - (int)strlen(size) * FONT_W, false, 6), C_WHITE, false);
+    cvGlyphs(c, SCR_W - 4 - menu - (int)strlen(size) * FONT_W, 2, size, C_WHITE);
+    if (menu) {
+      cvFill(c, 282, 1, 36, 14, T_SEL);
+      cvGlyphs(c, 288, 2, "Menu", C_WHITE);
+    }
     snprintf(total, sizeof(total), "%lu%s", (unsigned long)txtAvail(d),
              d.full ? " max" : d.done ? "" : "+");
     unsigned pct = d.size ? (unsigned)((uint64_t)lastEnd * 100 / d.size) : 100;
@@ -5245,7 +5548,7 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
     cvFill(c, 0, SCR_H - 3, SCR_W, 3, T_LINE);                   // reading progress
     cvFill(c, 0, SCR_H - 3, SCR_W * pct / 100, 3, T_ACC);
   }
-  gfx->draw16bitRGBBitmap(0, 0, fb[0], SCR_W, SCR_H);
+  panelPush(0, 0, fb[0], SCR_W, SCR_H);
   return longest;
 }
 
@@ -5502,6 +5805,7 @@ static void viewText(const std::string &path, const char *name) {
   if (open) live = {L_TXT, key, pos.line, 0, false};
   int hcol = 0, longest = 0;
   menuAsked = markAsked = false;
+  mouseFlush();
   findText.clear();
   int64_t chapter = -1;              // last chapter jumped to
   Repeat rv = {0, 0}, rh = {0, 0};
@@ -5513,6 +5817,25 @@ static void viewText(const std::string &path, const char *name) {
     if (usbLost(path) || (k & (PAD_CIRCLE | PAD_SQUARE))) break;
     const char typed = kbKey == K2_CHAR ? kbText[0] : 0;
     if (typed) kbKey = 0;
+    mouseMoved();
+    int tapPage = 0;
+    bool tapImage = false;
+    if (mouseClick()) {
+      const int x = mouseX(), y = mouseY();
+      if (txtBars && y < 16 && x >= 282) menuAsked = true;
+      else if (txtShownImage >= 0 && x >= txtImgX && x < txtImgX + txtImgW && y >= txtImgY &&
+               y < txtImgY + txtImgH)
+        tapImage = true;
+      else tapPage = y < SCR_H / 2 ? -1 : 1;
+    }
+    const int wheel = mouseWheel();
+    if (wheel && txtAvail(d)) {
+      const TextPos was = pos;
+      if (wheel > 0) txtEnsure(d, pos.line + 60);
+      txtScroll(d, pos, wheel * 3, vis);
+      chapter = -1;
+      if (pos.line != was.line || pos.sub != was.sub) dirty = true;
+    }
     // .epub: Select (or the I key) shows the pictures inside the book
     if (d.book && ((k & PAD_SELECT) || typed == 'i' || typed == 'I')) {
       epubImages(path, name, d, epubNearest(d, pos.line));
@@ -5544,7 +5867,7 @@ static void viewText(const std::string &path, const char *name) {
     const uint32_t every = (padDpad & (PAD_UP | PAD_DOWN))
                                ? 45 : 170 - min(abs((int)padSY), 127);
     const int step = repeatStep(rv, vd, 300, every);
-    const int page = k & PAD_R1 ? 1 : k & PAD_L1 ? -1 : 0;
+    const int page = k & PAD_R1 ? 1 : k & PAD_L1 ? -1 : tapPage;
     if ((step || page) && txtAvail(d)) {
       if (step > 0 || page > 0) txtEnsure(d, pos.line + 60);
       if (step) txtScroll(d, pos, step, vis);
@@ -5572,7 +5895,7 @@ static void viewText(const std::string &path, const char *name) {
       hcol = 0;
       dirty = true;
     }
-    if ((k & PAD_CROSS) && d.book && txtShownImage >= 0) {
+    if (((k & PAD_CROSS) || tapImage) && d.book && txtShownImage >= 0) {
       epubImages(path, name, d, d.book->images[txtShownImage].file);
       keptKeys = 0;
       dirty = true;
@@ -5848,11 +6171,52 @@ static std::string m3uText(const std::string &dir, const std::vector<std::string
   return out;
 }
 
+// ------------------------------------------------------------------- search
+// Results are shown by the browser itself: entries then hold full paths and
+// cwd is "?" (not a folder).
+static bool searching = false;
+static std::string findFrom, findFromSel, findTitle;   // where the search began
+static int findFromRow = 0;
+static uint32_t findGen[2];
+
+static std::string pathOf(const Entry &e) { return searching ? e.name : cwd + "/" + e.name; }
+static const char *leafName(const Entry &e) {
+  return searching && e.type == E_FILE ? e.name.c_str() + e.name.rfind('/') + 1 : e.name.c_str();
+}
+
+static const char *const FIND_KINDS[] = {"All", "Video", "Audio", "Images", "Comics", "Books",
+                                         "Playlists", ".mp3", ".avi", ".wav", ".cbz", ".epub",
+                                         ".txt", ".jpg", ".png"};
+#define FIND_KIND_N ((int)(sizeof(FIND_KINDS) / sizeof(FIND_KINDS[0])))
+
+// `needle` is already folded by foldUtf8().
+static bool searchMatch(const char *leaf, int filter, const std::u32string &needle, bool showAll) {
+  const FileKind k = kindOf(leaf);
+  bool ok;
+  switch (filter) {
+    case 0: ok = showAll || k != K_NONE; break;
+    case 1: ok = hasExt(leaf, ".avi"); break;
+    case 2: ok = hasExt(leaf, ".wav") || hasExt(leaf, ".mp3"); break;
+    case 3: ok = k == K_IMG; break;
+    case 4: ok = k == K_CBZ; break;
+    case 5: ok = k == K_TXT; break;
+    case 6: ok = k == K_PL; break;
+    default:
+      ok = hasExt(leaf, FIND_KINDS[filter]) ||
+           (!strcmp(FIND_KINDS[filter], ".jpg") && hasExt(leaf, ".jpeg"));
+  }
+  if (!ok || needle.empty()) return ok;
+  std::u32string hay;
+  foldUtf8((const uint8_t *)leaf, strlen(leaf), hay);
+  return hay.find(needle) != std::u32string::npos;
+}
+
 static void drawBrowser();
 
 // ROOT and loadDir() are the only two places the listing changes. Each sets the
 // path, rows and cursor together, then repaints.
 static void loadRoot(int pick = 0) {
+  searching = false;
   artClear();
   cwd = "";
   marks.clear();                     // marks do not survive leaving a drive
@@ -5869,7 +6233,7 @@ static void loadTimes() {
   for (size_t i = 0; i < entries.size(); i++) {
     Entry &e = entries[i];
     struct stat st;
-    if (e.type != E_UP && stat((cwd + "/" + e.name).c_str(), &st) == 0) {
+    if (e.type != E_UP && stat(pathOf(e).c_str(), &st) == 0) {
       e.mtime = (uint32_t)st.st_mtime;
       e.size = (uint32_t)st.st_size;
       e.sized = true;
@@ -5894,7 +6258,7 @@ static void sortEntries() {
     if (sortKey == S_DATE) c = a.mtime < b.mtime ? -1 : a.mtime > b.mtime;
     else if (sortKey == S_TYPE) c = strcasecmp(extOf(a), extOf(b));
     if (c) return sortDesc ? c > 0 : c < 0;
-    c = strcasecmp(a.name.c_str(), b.name.c_str());
+    c = strcasecmp(leafName(a), leafName(b));
     return sortKey == S_NAME && sortDesc ? c > 0 : c < 0;    // ties: A to Z
   });
 }
@@ -5967,6 +6331,7 @@ static bool loadDir(const std::string &dir, const std::string pick = "", int fal
 
   if (!marks.empty() && driveOfPath(marks[0]) != driveOfPath(dir)) marks.clear();
   artClear();
+  searching = false;
   cwd = dir;
   cwdGen = storageGeneration(driveOfPath(dir));
   entries.swap(fresh);
@@ -5985,10 +6350,11 @@ static bool loadDir(const std::string &dir, const std::string pick = "", int fal
 }
 
 static void composeHeader() {
-  const char *src = cwd.empty() ? "ROOT" : cwd.rfind("/sd", 0) == 0 ? "SD" : "USB";
+  const char *src = cwd.empty() ? "ROOT" : searching ? "FIND" : cwd.rfind("/sd", 0) == 0 ? "SD" : "USB";
   std::string leaf = "/";            // only the current folder's own name
   if (!cwd.empty() && cwd.find('/', 1) != std::string::npos)
     leaf = cwd.substr(cwd.rfind('/') + 1);
+  if (searching) leaf = findTitle;
   char vol[10], tail[32];
   volumeText(vol, sizeof(vol));
   char sort[8] = "";
@@ -6083,7 +6449,7 @@ static bool composeCell(int i) {
   }
   const int bx = x + 4, by = y + 3;
   cvFill(c, bx, by, ART_W, ART_H, T_BAR);
-  const std::string path = cwd + "/" + e.name;
+  const std::string path = pathOf(e);
   const Art *a = e.type == E_FILE ? artFind(path) : nullptr;
   const FileKind kind = e.type == E_FILE ? kindOf(e.name.c_str()) : K_NONE;
   if (a && a->px) {
@@ -6107,7 +6473,7 @@ static bool composeCell(int i) {
     cvUtf8(c, bx + 48 - textW(ext, true) / 2, by + 28, ext, T_TEXT, true);
   }
   if (!marks.empty() && markIndex(path) >= 0) cvFill(c, bx, by, 10, 10, T_OK);
-  const std::string label = fitText(e.name, 98, false, 6);
+  const std::string label = fitText(leafName(e), 98, false, 6);
   cvUtf8(c, x + 52 - textW(label, false) / 2, y + 79, label, i == sel ? C_WHITE : T_TEXT, false);
   composeScroll(y, y + GRID_H);
   return true;
@@ -6123,13 +6489,13 @@ static bool composeRow(int i) {
   int row = i - (sel / ROWS) * ROWS;
   if (row < 0 || row >= ROWS || i >= (int)entries.size()) return false;
   Entry &e = entries[i];
-  std::string label = e.name;
+  std::string label = leafName(e);
   if (e.type == E_DIR) label += "/";
   // From the resume ring: time left, book line or comic page.
   char badge[14] = "";
   const FileKind kind = e.type == E_FILE ? kindOf(e.name.c_str()) : K_NONE;
   if (ring.count && (kind == K_AV || kind == K_TXT || kind == K_CBZ)) {
-    const std::string path = cwd + "/" + e.name;
+    const std::string path = pathOf(e);
     if (!e.sized) {                  // one stat per row, then cached
       e.size = fileSizeOf(path);
       e.sized = true;
@@ -6159,7 +6525,7 @@ static bool composeRow(int i) {
   if (kind == K_CBZ) fg = T_CBZ;
   if (kind == K_PL) fg = C_CYAN;
   const bool on = i == sel;
-  const bool marked = !marks.empty() && markIndex(cwd + "/" + e.name) >= 0;
+  const bool marked = !marks.empty() && markIndex(pathOf(e)) >= 0;
   if (marked) fg = T_OK;
   const Canvas c = screenCv();
   cvFill(c, 0, y, SCR_W, ROW_H, T_BG);
@@ -6193,7 +6559,7 @@ static void composeFooter() {
     if (sel >= 0 && sel < (int)entries.size() && entries[sel].type == E_FILE) {
       Entry &e = entries[sel];
       if (!e.sized) {
-        e.size = fileSizeOf(cwd + "/" + e.name);
+        e.size = fileSizeOf(pathOf(e));
         e.sized = true;
       }
       char sz[12];
@@ -6209,6 +6575,12 @@ static void composeFooter() {
   if (footNote) {
     text = footNote;
     color = C_YELLOW;
+  } else if (searching && sel > 0 && sel < (int)entries.size()) {
+    const std::string &p = entries[sel].name;          // which drive and folder
+    const size_t root = p.rfind("/sd", 0) == 0 ? 3 : 4, slash = p.rfind('/');
+    text = std::string(root == 3 ? "[SD] " : "[USB] ") +
+           (slash > root ? p.substr(root, slash - root) : std::string("/"));
+    color = T_TEXT;
   } else if (!cwd.empty() && sel > 0 && sel < (int)entries.size() &&
              textW(entries[sel].name, true) > 240) {
     text = entries[sel].name;
@@ -6247,6 +6619,8 @@ static void composeBrowser() {
 }
 
 static void drawBrowser() {
+  mouseFlush();
+  searchAsked = false;
   footNote = nullptr;
   noteUntil = 0;
   if (cwd.empty()) {
@@ -6270,11 +6644,10 @@ static uint16_t *artMake(const std::string &path, int &w, int &h) {
   if (hasExt(p, ".avi")) {
     AviStream v;
     if (v.open(p, ioBuf, IO_BUF_SZ) && v.isMjpeg && v.width <= 320 && v.height <= 240) {
-      const uint32_t want = min((uint32_t)15, v.totalFrames ? v.totalFrames - 1 : 0);
       uint32_t size;
       AviStream::Type t;
       for (int n = 0; n < 200 && (t = v.next(size)) != AviStream::END; n++) {
-        if (t != AviStream::VIDEO || !size || size > JPEG_SLOT_SZ || v.index < want) continue;
+        if (t != AviStream::VIDEO || !size || size > JPEG_SLOT_SZ) continue;
         Shot s = {};
         if (v.read(jpegSlot[0], size) == size && decode({0, size, v.index}, 1, s))
           px = shrinkPic(fb[1], s.w, s.h, ART_W, ART_H, w, h);
@@ -6290,12 +6663,15 @@ static uint16_t *artMake(const std::string &path, int &w, int &h) {
     ByteSrc src = {fd, nullptr, 0, (uint32_t)sz, 0};
     const char *err = "";
     bool ok = false;
+    jpgFitW = ART_W;
+    jpgFitH = ART_H;
     if (hasExt(p, ".cbz")) {
       std::vector<ZipPage> pages;
       ok = cbzList(src, pages, &err) && !pages.empty() && cbzLoad(src, pages[0], &err);
     } else {
       ok = loadPicture(src, &err);
     }
+    jpgFitW = jpgFitH = 0;
     if (ok) {
       px = shrinkPic(imgBuf, imgW, imgH, ART_W, ART_H, w, h);
       imgFree();
@@ -6306,24 +6682,27 @@ static uint16_t *artMake(const std::string &path, int &w, int &h) {
 }
 
 static uint16_t artKept;             // pressed while a thumbnail was decoding
+static uint8_t artKey;               // and typed
 
-// Loads at most one missing thumbnail of the page on screen.
+// Loads missing thumbnails of the page on screen for about 50 ms, or until
+// there is input.
 static void artStep() {
   if (!gridOn()) return;
+  const uint32_t began = millis();
   const int first = (sel / GRID_PER) * GRID_PER;
   for (int i = first; i < first + GRID_PER && i < (int)entries.size(); i++) {
     if (entries[i].type != E_FILE) continue;
     const char *n = entries[i].name.c_str();
     const FileKind kind = kindOf(n);
     if (!(kind == K_IMG || kind == K_CBZ || hasExt(n, ".avi") || hasExt(n, ".mp3"))) continue;
-    const std::string path = cwd + "/" + entries[i].name;
+    const std::string path = pathOf(entries[i]);
     if (artFind(path)) continue;
     int w = 0, h = 0;
     decodeYields = true;
     keptKeys = 0;
     uint16_t *px = artMake(path, w, h);
     decodeYields = false;
-    artKept = keptKeys;
+    artKept |= keptKeys;
     keptKeys = 0;
     if (!px && (artKept || startTapped)) return;     // interrupted: again later
     Art *slot = &artCache[0];
@@ -6332,11 +6711,24 @@ static void artStep() {
     heap_caps_free(slot->px);
     *slot = {path, px, w, h, ++artClock};            // null px: keep the icon
     drawRow(i);
-    return;
+    if (millis() - began >= 50) return;
+    const uint16_t k = pollInput();
+    artKey = kbKey;
+    if (k || artKey || startTapped || mMoved || mLeft || mWheel) { artKept |= k; return; }
   }
 }
 
+// Back to the folder the search was started from.
+static void searchLeave() {
+  const std::string from = findFrom, pick = findFromSel;
+  searching = false;
+  marks.clear();
+  if (from.empty()) loadRoot(findFromRow);
+  else if (!loadDir(from, pick)) loadRoot();
+}
+
 static void goUp() {
+  if (searching) { searchLeave(); return; }
   if (cwd.empty()) return;
   size_t slash = cwd.rfind('/');
   if (slash == 0) {                              // at /sd or /usb
@@ -6413,9 +6805,9 @@ static void playFrom(int row) {
 
   while (row >= 0) {
     sel = row;
-    if (cwd.rfind("/usb", 0) == 0 && storageUsbRemoved()) break;
-    const std::string name = entries[row].name;
-    const std::string path = cwd + "/" + name;
+    const std::string name = leafName(entries[row]);
+    const std::string path = pathOf(entries[row]);
+    if (usbLost(path)) break;
     const FileKind kind = kindOf(name.c_str());
     int files = 0;
     for (const auto &e : entries)
@@ -6468,15 +6860,15 @@ static void openSelected() {
     artClear();                        // PSRAM back for the players and viewers
     if (kind == K_PL) {
       std::vector<std::string> q;
-      m3uLoad(cwd + "/" + e.name, q);
+      m3uLoad(pathOf(e), q);
       if (q.empty()) { flashNote("No playable entries"); return; }
       playQueue(q, 0);
       drawBrowser();
       return;
     }
     if (kind == K_TXT || kind == K_CBZ) {
-      if (kind == K_TXT) viewText(cwd + "/" + e.name, e.name.c_str());
-      else viewComic(cwd + "/" + e.name, e.name.c_str());
+      if (kind == K_TXT) viewText(pathOf(e), leafName(e));
+      else viewComic(pathOf(e), leafName(e));
       drawBrowser();                   // same folder, same row
     } else {
       playFrom(sel);
@@ -6518,6 +6910,19 @@ static bool stale(Drive d, uint32_t gen) {
 
 static bool dropStale() {
   if (!clip.paths.empty() && stale(clip.drive, clip.gen)) clip.paths.clear();
+  if (searching) {                   // keep the results of the other drive
+    const size_t was = entries.size();
+    for (size_t i = entries.size(); i-- > 1;) {
+      const Drive d = driveOfPath(entries[i].name);
+      if (stale(d, findGen[d])) entries.erase(entries.begin() + i);
+    }
+    if (entries.size() == was) return false;
+    marks.clear();
+    dragging = false;
+    sel = min(sel, (int)entries.size() - 1);
+    artClear();
+    return true;
+  }
   if (cwd.empty() || !stale(driveOfPath(cwd), cwdGen)) return false;
   loadRoot();
   return true;
@@ -6532,7 +6937,8 @@ static void dragApply() {
     if (entries[i].type == E_UP) continue;
     const bool want = i >= lo && i <= hi ? dragMark : (dragRows[i] & 1) != 0;
     if (want == ((dragRows[i] & 2) != 0)) continue;
-    const std::string path = cwd + "/" + entries[i].name;
+    const std::string path = pathOf(entries[i]);
+    if (searching && driveOfPath(path) != driveOfPath(pathOf(entries[dragAnchor]))) continue;
     const int m = markIndex(path);
     if (want && m < 0) marks.push_back(path);
     if (!want && m >= 0) marks.erase(marks.begin() + m);
@@ -6554,10 +6960,12 @@ static void dragDraw(int old) {
 
 static void dragBegin() {
   if (cwd.empty() || entries.empty() || entries[sel].type == E_UP) return;
+  if (searching && !marks.empty() && driveOfPath(marks[0]) != driveOfPath(entries[sel].name))
+    marks.clear();
   dragRows.assign(entries.size(), 0);
   if (!marks.empty())
     for (size_t i = 1; i < entries.size(); i++)
-      if (markIndex(cwd + "/" + entries[i].name) >= 0) dragRows[i] = 3;
+      if (markIndex(pathOf(entries[i])) >= 0) dragRows[i] = 3;
   dragAnchor = dragLast = sel;
   dragMark = !(dragRows[sel] & 1);   // the first row decides for the whole drag
   dragging = true;
@@ -6622,14 +7030,15 @@ static int popup(const char *title, const char *note, const char *const *items, 
   cvUtf8(cv, 22, y + 3, fitText(title, 276, true, 0), T_TEXT, true);
   cvUtf8(cv, 22, y + 20, fitText(note, 276, false, 8), T_ACC, false);
   cvFill(cv, 18, y + 36, 284, 1, T_LINE);
-  int at = 0;
+  int at = 0, skip = 0;
   bool dirty = true, first = true;
+  mouseFlush();
   Repeat r = {0, 0};
   r.last = heldVertical(64);         // a held direction does not move at once
   r.next = millis() + 350;
   for (;;) {
     if (dirty) {
-      const int skip = max(0, at - vis + 1);
+      skip = constrain(skip, max(0, at - vis + 1), at);  // hovering never scrolls
       for (int i = skip; i < skip + vis; i++) {
         const int iy = y + 38 + (i - skip) * 18;
         cvFill(cv, 18, iy, 284, 18, i == at ? T_SEL : T_BAR);
@@ -6649,6 +7058,14 @@ static int popup(const char *title, const char *note, const char *const *items, 
     const uint16_t k = pollInput();
     if (k & (PAD_CIRCLE | PAD_SQUARE)) return -1;
     if (k & PAD_CROSS) return at;
+    const int under = popupHit(mouseX(), mouseY(), y, skip, vis);
+    if (mouseMoved() && under >= 0 && under != at) { at = under; dirty = true; }
+    const int wheel = mouseWheel();
+    if (wheel) { at = constrain(at + wheel, 0, n - 1); dirty = true; }
+    if (mouseClick()) {
+      if (under >= 0) return under;
+      if (all && mouseY() >= y + h - 13 && mouseY() < y + h) { *all = !*all; dirty = true; }
+    }
     if (all && (k & PAD_TRIANGLE)) { *all = !*all; dirty = true; }
     const int step = repeatStep(r, heldVertical(64), 350, 120);
     if (step) { at = (at + step + n) % n; dirty = true; }
@@ -6664,7 +7081,8 @@ static void banner(uint16_t color, const char *a, const char *b) {
   cvUtf8(c, 8, 110, fitText(b, 300, true, 4), C_WHITE, true);
   cvGlyphs(c, 8, 152, "Press X or O", T_TEXT);
   blit(70, 100);
-  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
+  mouseFlush();
+  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE)) && !mouseClick()) delay(10);
 }
 
 static const char *fsText(FsResult r) {
@@ -6692,7 +7110,7 @@ static void jobScreen(const char *title, bool bytes) {
   jobTitle = title;
   jobBytes = bytes;
   jobDrawn = 0;
-  gfx->fillScreen(C_BLACK);
+  screenFill(C_BLACK);
   gfx->fillRect(0, 30, SCR_W, 34, 0xA000);
   gfx->setTextSize(2);
   gfx->setTextColor(C_WHITE);
@@ -6744,7 +7162,7 @@ static bool keepMeasuring() {
 static std::vector<std::string> targets() {
   std::vector<std::string> all = marks, out;
   if (all.empty() && !cwd.empty() && !entries.empty() && entries[sel].type != E_UP)
-    all.push_back(cwd + "/" + entries[sel].name);
+    all.push_back(pathOf(entries[sel]));
   for (const std::string &p : all) {
     bool inside = false;
     for (const std::string &q : all)
@@ -6763,6 +7181,15 @@ static void refresh(const std::string &select) {
   std::string dir = cwd;
   space[DRIVE_SD].valid = space[DRIVE_USB].valid = false;
   marks.clear();
+  if (searching) {                   // drop what was moved or deleted
+    struct stat st;
+    for (size_t i = entries.size(); i-- > 1;)
+      if (stat(entries[i].name.c_str(), &st)) entries.erase(entries.begin() + i);
+    sel = constrain(old, 0, (int)entries.size() - 1);
+    artClear();
+    drawBrowser();
+    return;
+  }
   if (stale(d, cwdGen)) { loadRoot(); return; }
   while (!loadDir(dir, select, old)) {
     const size_t slash = dir.rfind('/');
@@ -6890,7 +7317,7 @@ static void deleteItems(const std::vector<std::string> &items) {
   writing = false;
   if (r != FS_OK && !menuWanted) banner(0xA000, fsText(r), job.name.c_str());
   pruneClip();
-  const Drive d = driveOfPath(cwd);
+  const Drive d = driveOfPath(items[0]);
   refresh("");
   measureSpace(d);
   endWrite();
@@ -6898,7 +7325,8 @@ static void deleteItems(const std::vector<std::string> &items) {
 
 static void properties(const std::vector<std::string> &items) {
   const bool root = cwd.empty();
-  const Drive d = root ? (Drive)sel : driveOfPath(cwd);
+  if (searching && items.empty()) return;            // ".." is not a folder here
+  const Drive d = root ? (Drive)sel : driveOfPath(searching ? items[0] : cwd);
   FsStats s = {};
   struct stat st = {};
   std::vector<std::string> list = items;
@@ -6962,7 +7390,8 @@ static void properties(const std::vector<std::string> &items) {
   }
   cvGlyphs(cv, 6, 224, "X or O: back", C_WHITE);
   blit(0, SCR_H);
-  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE))) delay(10);
+  mouseFlush();
+  while (!(pollInput() & (PAD_CROSS | PAD_CIRCLE | PAD_SQUARE)) && !mouseClick()) delay(10);
 }
 
 // ------------------------------------------------------------------- names
@@ -7065,7 +7494,8 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
   if (!original.empty() && dot != std::string::npos && dot &&
       !(stat((dir + "/" + original).c_str(), &st) == 0 && S_ISDIR(st.st_mode)))
     cur = dot;                       // just before ".ext"
-  bool osk = !ps2Present(), caps = false, dirty = true, result = false;
+  bool osk = !ps2Present() || ps2mAlive(), caps = false, dirty = true, result = false;
+  mouseFlush();
   int row = 0, col = 0;
   Repeat rv = {heldVertical(64), millis() + 350}, rh = {heldHorizontal(64), millis() + 350};
   Ps2Event e;
@@ -7077,7 +7507,19 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
     if (driveOfPath(dir) == DRIVE_USB && storageUsbRemoved()) break;
     Act act = NA_NONE;
     std::string ins;
-    const uint16_t k = pollInput();
+    uint16_t k = pollInput();
+    {                                                // hover highlights, click types
+      const bool moved = mouseMoved(), click = mouseClick();
+      mouseWheel();
+      int r = 0, c = 0;
+      if (click && !osk) {
+        osk = dirty = true;
+      } else if ((moved || click) && osk &&
+                 oskHit(mouseX(), mouseY(), promptKeys(caps).size(), r, c)) {
+        if (r != row || c != col) { row = r; col = c; dirty = true; }
+        if (click) k |= PAD_CROSS;
+      }
+    }
     if (ps2Present() && ps2Next(e)) {
       osk = false;
       dirty = true;
@@ -7201,6 +7643,17 @@ static void renameItem(const std::string path) {
     repath(cwd, path, to);
     space[driveOfPath(to)].valid = false;
   }
+  if (searching) {
+    if (r == FS_OK) {
+      for (Entry &en : entries)
+        if (en.name == path) { en.name = to; en.sized = false; }
+      resort();
+    }
+    artClear();
+    drawBrowser();
+    endWrite();
+    return;
+  }
   const bool here = r == FS_OK && cwd == dir;
   if (!loadDir(cwd, here ? name : keep, old)) {
     loadRoot();
@@ -7233,6 +7686,106 @@ static void showPendingNote() {
   pendingNote = nullptr;
 }
 
+// Walks the drives with a stack of its own. Stops on O / Esc / right click,
+// keeping what was found.
+static void findScan(const std::vector<std::string> &roots, int filter, const std::u32string &needle,
+                     std::vector<Entry> &out, bool &cut) {
+  std::vector<std::pair<std::string, uint8_t>> todo;
+  for (size_t i = roots.size(); i-- > 0;) todo.push_back({roots[i], 1});
+  uint32_t shown = millis() - 1000, seen = 0;
+  bool stop = false;
+  while (!todo.empty() && !stop) {
+    const std::pair<std::string, uint8_t> at = todo.back();
+    todo.pop_back();
+    DIR *d = opendir(at.first.c_str());
+    if (!d) continue;
+    for (;;) {
+      if (!(seen++ % 16)) {
+        if (pollInput() & (PAD_CIRCLE | PAD_SQUARE)) { stop = true; break; }
+        if (usbLost(at.first)) break;
+        if (millis() - shown > 250) {
+          shown = millis();
+          char line[48];
+          snprintf(line, sizeof(line), "Scanning... %u found   O/Esc: stop", (unsigned)out.size());
+          const Canvas c = screenCv();
+          cvFill(c, 0, 96, SCR_W, 48, T_BAR);
+          cvGlyphs(c, 8, 114, line, T_TEXT);
+          blit(96, 48);
+          delay(1);
+        }
+      }
+      dirent *e = readdir(d);
+      if (!e) break;
+      const char *n = e->d_name;
+      if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
+      const std::string path = at.first + "/" + n;
+      if (path.size() > 500) continue;
+      if (e->d_type == DT_DIR) {
+        if (at.second < FIND_DEPTH && todo.size() < 1024) todo.push_back({path, (uint8_t)(at.second + 1)});
+        else cut = true;
+      } else if (searchMatch(n, filter, needle, showAllFiles)) {
+        if (out.size() >= MAX_ENTRIES) { cut = stop = true; break; }
+        out.push_back({path, E_FILE, 0, 0, false});
+      }
+    }
+    closedir(d);
+  }
+}
+
+// Asks where, what and which name, then shows the matches in the browser.
+static void searchStart() {
+  searchAsked = false;
+  const bool sd = storageMounted(DRIVE_SD), usb = storageMounted(DRIVE_USB);
+  if (!sd && !usb) {
+    message("No drive to search");
+    waitMs(1500);
+    drawBrowser();
+    return;
+  }
+  std::vector<std::string> scopes;
+  if (sd && usb) scopes.push_back("Both drives");
+  if (sd) scopes.push_back("SD only");
+  if (usb) scopes.push_back("USB only");
+  int s = 0, f = 0;
+  const std::vector<std::string> kinds(FIND_KINDS, FIND_KINDS + FIND_KIND_N);
+  std::string query;
+  if (listPick("Search: where", scopes, s, "X:select  O:back") != PAD_CROSS ||
+      listPick("Search: what", kinds, f, "X:select  O:back") != PAD_CROSS ||
+      !namePrompt("Name contains (empty: all)", "", "", query)) {
+    drawBrowser();
+    return;
+  }
+  std::vector<std::string> roots;
+  if (scopes[s] != "USB only" && sd) roots.push_back("/sd");
+  if (scopes[s] != "SD only" && usb) roots.push_back("/usb");
+  if (!searching) {
+    findFrom = cwd;
+    findFromRow = sel;
+    findFromSel = !cwd.empty() && sel < (int)entries.size() ? entries[sel].name : "";
+  }
+  std::u32string needle;
+  foldUtf8((const uint8_t *)query.data(), query.size(), needle);
+  findGen[DRIVE_SD] = storageGeneration(DRIVE_SD);
+  findGen[DRIVE_USB] = storageGeneration(DRIVE_USB);
+  std::vector<Entry> found = {{"..", E_UP, 0, 0, false}};
+  std::vector<Entry> hits;
+  bool cut = false;
+  findScan(roots, f, needle, hits, cut);
+  found.insert(found.end(), hits.begin(), hits.end());
+  searching = true;
+  cwd = "?";
+  findTitle = "Search: " + kinds[f] + (query.empty() ? "" : " " + query);
+  entries.swap(found);
+  marks.clear();
+  dragging = timesLoaded = false;
+  listCut = cut;
+  artClear();
+  sel = 0;
+  sortEntries();
+  sel = entries.size() > 1 ? 1 : 0;
+  drawBrowser();
+}
+
 // Keys with no pad equivalent. Returns true if the key was used up.
 static bool browserKey(uint8_t key) {
   const int n = entries.size();
@@ -7243,10 +7796,11 @@ static bool browserKey(uint8_t key) {
       if (dragging) dragFinish();
       return true;
     }
+    if (!strcmp(kbText, "/")) { searchStart(); return true; }
     const size_t len = strlen(kbText);               // jump to the next such name
     for (int i = 1; i <= n; i++) {
       const int at = (sel + i) % n;
-      if (strncasecmp(entries[at].name.c_str(), kbText, len)) continue;
+      if (strncasecmp(leafName(entries[at]), kbText, len)) continue;
       sel = at;
       drawBrowser();
       break;
@@ -7268,28 +7822,6 @@ static bool browserKey(uint8_t key) {
   return true;
 }
 
-// The playlist being built: play, reorder, remove, clear.
-static void playlistScreen() {
-  int at = 0;
-  for (;;) {
-    std::vector<std::string> rows;
-    for (size_t i = 0; i < plist.size(); i++)
-      rows.push_back(std::to_string(i + 1) + ". " + leafOf(plist[i]));
-    const uint16_t k = listPick("Playlist", rows, at, "X:play L1/R1:move []:del TRI:clear O:back");
-    if (k == PAD_CIRCLE) return;
-    if (plist.empty()) continue;
-    if (k == PAD_CROSS) { playQueue(plist, at); return; }
-    if (k == PAD_L1 && at > 0) { std::swap(plist[at], plist[at - 1]); at--; }
-    else if (k == PAD_R1 && at + 1 < (int)plist.size()) { std::swap(plist[at], plist[at + 1]); at++; }
-    else if (k == PAD_SQUARE) plist.erase(plist.begin() + at);
-    else if (k == PAD_TRIANGLE) {
-      int yes = 0;
-      if (listPick("Clear the playlist?", {"No", "Yes, clear it"}, yes, "X:select  O:back") == PAD_CROSS && yes)
-        plist.clear();
-    }
-  }
-}
-
 // Writes a new .m3u8 in the current folder. Never replaces a file.
 static void savePlaylist() {
   std::string name = "Playlist";
@@ -7306,11 +7838,42 @@ static void savePlaylist() {
   endWrite();
 }
 
+// The playlist queue: play, reorder, remove, save, clear.
+static void playlistScreen() {
+  int at = 0;
+  for (;;) {
+    std::vector<std::string> rows;
+    for (size_t i = 0; i < plist.size(); i++)
+      rows.push_back(std::to_string(i + 1) + ". " + leafOf(plist[i]));
+    const int n = plist.size();
+    int saveRow = -1, clearRow = -1;
+    if (n && !cwd.empty() && !searching) { saveRow = rows.size(); rows.push_back("Save as .m3u8 here"); }
+    if (n) { clearRow = rows.size(); rows.push_back("Clear the queue"); }
+    const uint16_t k = listPick("Playlist queue", rows, at, "X:play L1/R1:move []:remove O:back",
+                                "^vX", 0, n);
+    if (k == PAD_CIRCLE) return;
+    if (at == saveRow) {
+      if (k == PAD_CROSS) savePlaylist();
+    } else if (at == clearRow) {
+      int yes = 0;
+      if (k == PAD_CROSS &&
+          listPick("Clear the queue?", {"No", "Yes, clear it"}, yes, "X:select  O:back") == PAD_CROSS && yes)
+        plist.clear();
+    } else if (at < n) {
+      if (k == PAD_CROSS) { playQueue(plist, at); return; }
+      if (k == PAD_L1 && at > 0) { std::swap(plist[at], plist[at - 1]); at--; }
+      else if (k == PAD_R1 && at + 1 < n) { std::swap(plist[at], plist[at + 1]); at++; }
+      else if (k == PAD_SQUARE) plist.erase(plist.begin() + at);
+    }
+  }
+}
+
 static void actionMenu() {
   enum Act { A_COPY, A_MOVE, A_RENAME, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL,
-             A_VIEW, A_ADD, A_LOAD, A_LIST, A_SAVE };
-  const char *items[16];
-  Act acts[16];
+             A_VIEW, A_ADD, A_LOAD, A_LIST, A_FIND };
+  const char *items[20];
+  Act acts[20];
+  char queue[40];
   int n = 0;
   auto add = [&](const char *text, Act a) { items[n] = text; acts[n++] = a; };
   const std::vector<std::string> t = targets();
@@ -7321,12 +7884,17 @@ static void actionMenu() {
   }
   bool audio = false;
   for (const std::string &p : t) audio |= kindOf(p.c_str()) == K_AV;
-  if (audio) add("Add to playlist", A_ADD);
-  if (t.size() == 1 && kindOf(t[0].c_str()) == K_PL) add("Load into editor", A_LOAD);
-  if (!plist.empty()) add("View / edit playlist", A_LIST);
-  if (!cwd.empty()) {
-    if (!plist.empty()) add("Save playlist (.m3u8)", A_SAVE);
-    add(gridView ? "View: Grid" : "View: List", A_VIEW);
+  if (audio) add("Add to playlist queue", A_ADD);
+  if (t.size() == 1 && kindOf(t[0].c_str()) == K_PL) add("Load into playlist queue", A_LOAD);
+  if (!plist.empty()) {
+    snprintf(queue, sizeof(queue), "Playlist queue (%u): order/save", (unsigned)plist.size());
+    add(queue, A_LIST);
+  }
+  add("Search files", A_FIND);
+  if (!cwd.empty()) add(gridView ? "View: Grid" : "View: List", A_VIEW);
+  if (searching) {
+    if (!marks.empty()) add("Clear marks", A_CLEAR);
+  } else if (!cwd.empty()) {
     if (!clip.paths.empty()) add("Paste here", A_PASTE);
     add("New folder", A_NEW);
     add(showAllFiles ? "Show all files: ON" : "Show all files: OFF", A_SHOW);
@@ -7346,8 +7914,8 @@ static void actionMenu() {
     case A_MOVE:
       clip.paths = t;
       clip.move = acts[c] == A_MOVE;
-      clip.drive = driveOfPath(cwd);
-      clip.gen = cwdGen;
+      clip.drive = driveOfPath(t[0]);
+      clip.gen = storageGeneration(clip.drive);
       marks.clear();
       break;
     case A_PASTE: pasteClip(); break;
@@ -7370,18 +7938,50 @@ static void actionMenu() {
       for (const std::string &p : t)
         if (kindOf(p.c_str()) == K_AV && plist.size() < LIST_MAX) plist.push_back(p);
       marks.clear();
-      pendingNote = "Added to playlist";
+      pendingNote = "Added to playlist queue";
       break;
     case A_LOAD:
       m3uLoad(t[0], plist);
       playlistScreen();
       break;
     case A_LIST: playlistScreen(); break;
-    case A_SAVE: savePlaylist(); break;
+    case A_FIND: searchStart(); break;
     default: break;
   }
   drawBrowser();
   showPendingNote();
+}
+
+// Redraws after sel moved away from `old`.
+static void selMoved(int old) {
+  if (sel == old) return;
+  if (!cwd.empty() && sel / perPage() != old / perPage()) {
+    drawBrowser();
+  } else {
+    drawRow(old);
+    drawRow(sel);
+    drawFooter();
+  }
+}
+
+// Hover selects, left opens the selected item, wheel pages. true = used.
+static bool browserMouse() {
+  const bool moved = mouseMoved(), click = mouseClick();
+  const int wheel = mouseWheel(), n = entries.size(), old = sel;
+  if (!n || (!moved && !click && !wheel)) return false;
+  if (wheel) {
+    sel = constrain(sel + wheel * (cwd.empty() ? 1 : perPage()), 0, n - 1);
+    selMoved(old);
+    return true;
+  }
+  const int i = browserHit(mouseX(), mouseY(), n, cwd.empty(), gridOn(), sel);
+  if (i < 0) return false;
+  if (moved) { sel = i; selMoved(old); }
+  if (click) {
+    if (i == sel) openSelected();
+    else { sel = i; selMoved(old); }
+  }
+  return click || sel != old;
 }
 
 // Once per mount. The screen is drawn first (with the remembered numbers), so
@@ -7413,8 +8013,9 @@ void setup() {
   pinMode(BTN_BOOT, INPUT_PULLUP);
   padBegin();
   ps2Begin();
+  ps2mBegin();
   if (!gfx->begin(TFT_SPI_HZ)) Serial.println("gfx begin failed");
-  gfx->fillScreen(C_BLACK);
+  screenFill(C_BLACK);
   gfx->setTextWrap(false);
   ledcAttach(TFT_BL, 5000, 8);
   ledcWrite(TFT_BL, backlight);
@@ -7431,6 +8032,7 @@ void setup() {
   underBot = (uint16_t *)heap_caps_malloc(SCR_W * OV_H * 2, MALLOC_CAP_SPIRAM);
   stripBuf = (uint16_t *)heap_caps_malloc(SCR_W * OV_H * 2, MALLOC_CAP_SPIRAM);
   if (!underTop || !underBot || !stripBuf) fatal("Overlay alloc");
+  shadow = (uint16_t *)heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM);   // for the cursor
   ioBuf = (uint8_t *)heap_caps_aligned_alloc(16, IO_BUF_SZ, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   audioStore = (uint8_t *)heap_caps_malloc(AUDIO_BUF_SZ + 1, MALLOC_CAP_SPIRAM);
   if (!ioBuf || !audioStore) fatal("Buffer alloc");
@@ -7483,13 +8085,22 @@ void loop() {
   k |= artKept & ~(PAD_LEFT | PAD_RIGHT | PAD_START);
   artKept = 0;
   if (startTapped) { startTapped = false; k |= PAD_START; }
+  if (menuAsked) { menuAsked = false; k |= PAD_START; }   // middle click: Actions
   const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
   if (step) k = (k & ~(PAD_UP | PAD_DOWN)) | (step < 0 ? PAD_UP : PAD_DOWN);
   const int across = repeatStep(side, gridOn() ? heldHorizontal(64) : 0, 350, 110);
   if (across) k |= across < 0 ? PAD_LEFT : PAD_RIGHT;
   if (dragging && !(padHeld & PAD_L3)) dragFinish();
-  const uint8_t key = kbKey;
-  kbKey = 0;
+  const uint8_t key = kbKey ? kbKey : artKey;
+  kbKey = artKey = 0;
+  if (searchAsked) {                 // Ctrl+F
+    searchAsked = false;
+    if (!dragging) { searchStart(); lastKey = millis(); return; }
+  }
+  if (!dragging && browserMouse()) {
+    lastKey = millis();
+    return;
+  }
   if (key && !dragging && browserKey(key)) {
     lastKey = millis();
     startTapped = false;

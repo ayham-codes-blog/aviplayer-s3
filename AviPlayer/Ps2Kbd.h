@@ -3,12 +3,15 @@
 //
 // The two ports use GPIO 1/2 and 5/6. The lines are never driven, so there are
 // no lock LEDs, and nothing here can block: with no keyboard it is just idle.
+// The port named by PS2_MOUSE_PORT belongs to Ps2Mouse.h and is not listened
+// to, unless that driver finds a keyboard there and hands it back.
 // Which pin of a pair is the clock is found by itself. Both orientations listen
 // on their own falling edge; in the wrong one the sampled "start bit" is the
 // clock while it is high, so it never begins a frame.
 #include <Arduino.h>
 #include "soc/soc.h"
 #include "soc/gpio_reg.h"
+#include "PinsStorage.h"
 
 // ---- wiring: two PS/2 ports, inputs only ----
 #define PS2_A_CLK   1
@@ -76,9 +79,16 @@ static void IRAM_ATTR ps2Isr(void *arg) {
   l.bits = 0;
 }
 
+static void ps2Listen(int port) {
+  for (Ps2Line &l : ps2Line)
+    if (l.port == port) pinMode(l.clk, INPUT);       // external resistors set the level
+  for (Ps2Line &l : ps2Line)
+    if (l.port == port) attachInterruptArg(l.clk, ps2Isr, &l, FALLING);
+}
+
 static void ps2Begin() {
-  for (Ps2Line &l : ps2Line) pinMode(l.clk, INPUT);  // external resistors set the level
-  for (Ps2Line &l : ps2Line) attachInterruptArg(l.clk, ps2Isr, &l, FALLING);
+  for (int port = 0; port < 2; port++)
+    if (port != PS2_MOUSE_PORT) ps2Listen(port);
 }
 
 // True once a keyboard has sent something and is still plugged in. With the

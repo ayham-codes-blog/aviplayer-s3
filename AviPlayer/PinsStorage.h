@@ -30,6 +30,15 @@
 #define I2S_LRC   42
 #define I2S_DOUT  40                    // amp DIN
 
+// ---- PS/2 ----
+// The mouse port is driven open-drain (Ps2Mouse.h); the other port stays
+// listen-only for the keyboard (Ps2Kbd.h).
+//   0 = mouse on port A (DATA 1, CLK 2), keyboard on port B (DATA 5, CLK 6)
+//   1 = mouse on port B (DATA 5, CLK 6), keyboard on port A (DATA 1, CLK 2);
+//       port B is shared with the Sega pad
+//  -1 = no mouse, keyboard listens on both
+#define PS2_MOUSE_PORT 0
+
 // ---- Wired PS1 controller ----
 #define PAD_DAT   15                    // DI
 #define PAD_CMD   16                    // DO
