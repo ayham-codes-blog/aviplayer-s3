@@ -18,9 +18,33 @@ struct MouseEvent {
   uint8_t buttons;                   // bit0 left, bit1 right, bit2 middle
 };
 
+// ----------------------------------------------- cursor box, wheel, seek bar
+#define CUR_BOX 16                   // saved patch and drawn arrow, at most
+#define MS_SPIKE 64                  // largest believable counts in one packet
+struct CurRect { int x, y, w, h; };  // patch and arrow rows are `w` pixels apart
+
+static inline CurRect curRectAt(int x, int y, int sw, int sh) {
+  x = x < 0 ? 0 : x >= sw ? sw - 1 : x;
+  y = y < 0 ? 0 : y >= sh ? sh - 1 : y;
+  return {x, y, sw - x < CUR_BOX ? sw - x : CUR_BOX, sh - y < CUR_BOX ? sh - y : CUR_BOX};
+}
+static inline void curGrab(uint16_t *patch, const uint16_t *screen, int sw, const CurRect &r) {
+  for (int row = 0; row < r.h; row++)
+    memcpy(patch + row * r.w, screen + (size_t)(r.y + row) * sw + r.x, r.w * 2);
+}
+static inline int wheelStep(int sel, int wheel, int rows, int n) {
+  const int to = sel + wheel * rows;
+  return n <= 0 || to < 0 ? 0 : to >= n ? n - 1 : to;
+}
+// The 3 px progress bar and the knobs around it, not the text above.
+static inline bool onSeekBar(int x, int y, int sh) {
+  return x >= 4 && x <= 315 && y >= sh - 9 && y < sh;
+}
+
 // ------------------------------------------------------------- packet parser
 struct Ps2MouseParser {
   uint8_t id = 0;                    // 3 or 4: wheel mouse, 4-byte packets
+  bool selfTest = false;             // 0xAA arrived after a quiet line
   uint8_t n = 0, last = 0, pkt[4] = {};
   bool hunting = false;              // wait for a pause before the next packet
   uint32_t at = 0;                   // time of the previous byte, us
@@ -35,7 +59,10 @@ struct Ps2MouseParser {
     const uint8_t prev = last;
     last = b;
     if (!n) {
-      if (prev == 0xAA && b == 0x00) return 2;       // its self-test report
+      // A plugged-in mouse reports AA 00 out of silence. Inside a stream the
+      // same two bytes are only the remains of a broken packet.
+      if (selfTest && prev == 0xAA && b == 0x00 && gap < 100000) { selfTest = false; return 2; }
+      selfTest = b == 0xAA && gap > 100000;
       if (hunting && gap < 3000) return 0;
       if ((b & 0xC8) != 0x08) { hunting = true; return 0; }   // bit 3 set, no overflow
       hunting = false;
@@ -44,9 +71,16 @@ struct Ps2MouseParser {
     if (n < (id ? 4 : 3)) return 0;
     n = 0;
     last = 0;
+    // A shifted stream shows up as an impossible fourth byte: drop, resync.
+    if ((id == 3 && ((int8_t)pkt[3] < -8 || (int8_t)pkt[3] > 7)) || (id == 4 && (pkt[3] & 0xC0))) {
+      lost();
+      return 0;
+    }
     e.buttons = pkt[0] & 7;
     e.dx = (int)pkt[1] - ((pkt[0] & 0x10) ? 256 : 0);
     e.dy = -((int)pkt[2] - ((pkt[0] & 0x20) ? 256 : 0));
+    e.dx = constrain(e.dx, -MS_SPIKE, MS_SPIKE);
+    e.dy = constrain(e.dy, -MS_SPIKE, MS_SPIKE);
     int z = 0;
     if (id == 4) z = ((pkt[3] & 0x0F) ^ 8) - 8;      // low nibble, signed
     else if (id == 3) z = (int8_t)pkt[3];
@@ -129,7 +163,8 @@ enum { MS_OFF, MS_WAIT, MS_INIT, MS_RUN };
 // identify, reset, IntelliMouse knock (200,100,80), read ID, 60 reports/s, enable
 static const uint8_t MS_SCRIPT[] = {0xF2, 0xFF, 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2, 0xF3, 60, 0xF4};
 static uint8_t msState = MS_OFF, msStep = 0, msPhase = 0;
-static uint32_t msAt = 0, msWaitMs = 0, msRetry = 0, msIdle = 0, msLow = 0;
+static uint32_t msAt = 0, msWaitMs = 0, msRetry = 0, msIdle = 0, msLow = 0, msPolled = 0;
+static uint8_t msLowCount = 0;
 static bool msFoundKeyboard = false;
 static Ps2MouseParser msParser;
 
@@ -205,7 +240,7 @@ static void msNextStep() {
     msParser.n = msParser.last = 0;
     msParser.hunting = false;
     msState = MS_RUN;
-    msLow = 0;
+    msLowCount = 0;
   }
 }
 
@@ -242,9 +277,15 @@ static bool ps2mPoll(MouseEvent &e) {
     return false;
   }
   if (msState == MS_RUN) {                           // unplugged: both lines low
-    if (digitalRead(msClk) || digitalRead(msData)) msLow = 0;
-    else if (!msLow) msLow = now | 1;
-    else if (now - msLow > 500) { msFail(); return false; }
+    // Six samples in a row, 100 ms apart. A stalled caller or a waiting byte
+    // starts the count again.
+    if (now - msPolled > 300 || msHead != msTail || digitalRead(msClk) || digitalRead(msData)) {
+      msLowCount = 0;
+    } else if (!msLowCount || now - msLow >= 100) {
+      msLow = now;
+      if (++msLowCount >= 6) { msFail(); return false; }
+    }
+    msPolled = now;
   }
   while (msTail != msHead && !msTxOn) {
     const uint8_t t = msTail, b = msQ[t];

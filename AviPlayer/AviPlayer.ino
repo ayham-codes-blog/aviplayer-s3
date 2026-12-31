@@ -584,13 +584,15 @@ static void saveLive() {
 }
 
 // ------------------------------------------------------------ mouse, cursor
-// The cursor is composited into whatever is pushed to the panel and removed
-// from the buffer again. `shadow` holds what is on the panel without it, so a
-// move over a still picture only repaints the few rows involved.
+// Source buffers are never written to. `shadow` mirrors the panel without the
+// arrow; the pixels under the arrow are copied from it into `curPatch`.
 static int mouseHX = SCR_W, mouseHY = SCR_H;         // half pixels
-static bool curShown = false, curStale = false;
+static bool curShown = false;                        // wanted
+static bool curOn = false;                           // on the panel now, at curAt
+static CurRect curAt = {0, 0, 0, 0};
+static uint16_t curPatch[CUR_BOX * CUR_BOX], curArrow[CUR_BOX * CUR_BOX];
 static uint32_t curMovedAt = 0;
-static int curL = 0, curT = 0, curR = 0, curB = 0;   // panel area that may show it
+static uint8_t curTopRun = 0;                        // motion packets in the top strip
 static uint16_t *shadow = nullptr;
 static bool shadowOk = false;
 static bool mMoved = false, mLeft = false, mRight = false, mMiddle = false, mHeld = false;
@@ -598,6 +600,7 @@ static int mWheel = 0, mDragX = 0, mDragY = 0;
 
 static int mouseX() { return mouseHX / 2; }
 static int mouseY() { return mouseHY / 2; }
+static bool topArmed() { return curShown && curTopRun >= 3; }
 
 // X outline, o fill, . see-through
 static const char *const CUR_SHAPE[CUR_H] = {
@@ -605,54 +608,73 @@ static const char *const CUR_SHAPE[CUR_H] = {
     "XoooooX....", "XooooooX...", "XoooooooX..", "XooooooooX.", "XoooooXXXXX", "XooXooX....",
     "XoX.XooX...", "XX..XooX...", "X....XooX..", ".....XXXX.."};
 
-// Draws the arrow's part of panel row y into line[0..w), which starts at x.
-static void curRow(uint16_t *line, int x, int y, int w) {
-  const int r = y - mouseY();
+// Draws the arrow at (cx, cy) into panel row y, held in line[0..w) from x.
+static void curRow(uint16_t *line, int x, int y, int w, int cx, int cy) {
+  const int r = y - cy;
   if (r < 0 || r >= CUR_H) return;
   for (int c = 0; c < CUR_W; c++) {
-    const int at = mouseX() + c - x;
+    const int at = cx + c - x;
     if (at >= 0 && at < w && CUR_SHAPE[r][c] != '.') line[at] = CUR_SHAPE[r][c] == 'X' ? 0x0000 : 0xFFFF;
   }
 }
 
-static void curCover(int x0, int y0, int x1, int y1) {
-  if (curR <= curL) { curL = x0; curT = y0; curR = x1; curB = y1; return; }
-  curL = min(curL, x0); curT = min(curT, y0);
-  curR = max(curR, x1); curB = max(curB, y1);
+static void curErase() {
+  if (!curOn) return;
+  gfx->draw16bitRGBBitmap(curAt.x, curAt.y, curPatch, curAt.w, curAt.h);
+  curOn = false;
+}
+
+// curAt and curPatch must be current.
+static void curPaint() {
+  memcpy(curArrow, curPatch, curAt.w * curAt.h * 2);
+  for (int r = 0; r < curAt.h; r++)
+    curRow(curArrow + r * curAt.w, curAt.x, curAt.y + r, curAt.w, curAt.x, curAt.y);
+  gfx->draw16bitRGBBitmap(curAt.x, curAt.y, curArrow, curAt.w, curAt.h);
+  curOn = true;
+}
+
+// Call before drawing on the panel with gfx-> directly. The arrow stays off
+// until the next full-screen push.
+static void curDirect() {
+  curErase();
+  shadowOk = false;
 }
 
 static void panelPush(int x, int y, uint16_t *px, int w, int h) {
-  if (!ps2mAlive()) {
-    shadowOk = false;
+  if (PS2_MOUSE_PORT < 0 || !shadow) {
     gfx->draw16bitRGBBitmap(x, y, px, w, h);
     return;
   }
-  if (shadow) {
-    for (int r = 0; r < h; r++)
-      memcpy(shadow + (size_t)(y + r) * SCR_W + x, px + (size_t)r * w, w * 2);
-    if (w == SCR_W && h == SCR_H) shadowOk = true;
-  }
-  const int cx = mouseX(), cy = mouseY();
-  const int x0 = max(cx, x), x1 = min(cx + CUR_W, x + w), y0 = max(cy, y), y1 = min(cy + CUR_H, y + h);
-  const bool hit = curShown && x0 < x1 && y0 < y1;
-  uint16_t under[CUR_H][CUR_W];
-  if (hit) {
-    for (int r = y0; r < y1; r++) {
-      uint16_t *line = px + (size_t)(r - y) * w + (x0 - x);
-      memcpy(under[r - y0], line, (x1 - x0) * 2);
-      curRow(line, x0, r, x1 - x0);
+  const CurRect at = curRectAt(mouseX(), mouseY(), SCR_W, SCR_H);
+  if (curOn && (!curShown || !shadowOk || at.x != curAt.x || at.y != curAt.y)) curErase();
+  const bool same = curOn;
+  for (int r = 0; r < h; r++)        // also with no mouse yet: it may be plugged in
+    memcpy(shadow + (size_t)(y + r) * SCR_W + x, px + (size_t)r * w, w * 2);
+  if (w == SCR_W && h == SCR_H) shadowOk = true;
+  const bool want = curShown && shadowOk;
+  const int top = max(at.y, y), end = min(at.y + at.h, y + h);
+  if (!want || top >= end || at.x >= x + w || at.x + at.w <= x) {
+    gfx->draw16bitRGBBitmap(x, y, px, w, h);
+  } else {                           // the arrow's rows go through a line buffer
+    if (top > y) gfx->draw16bitRGBBitmap(x, y, px, w, top - y);
+    uint16_t line[SCR_W];
+    for (int row = top; row < end; row++) {
+      memcpy(line, px + (size_t)(row - y) * w, w * 2);
+      curRow(line, x, row, w, at.x, at.y);
+      gfx->draw16bitRGBBitmap(x, row, line, w, 1);
     }
-    curCover(x0, y0, x1, y1);
+    if (end < y + h) gfx->draw16bitRGBBitmap(x, end, px + (size_t)(end - y) * w, w, y + h - end);
   }
-  gfx->draw16bitRGBBitmap(x, y, px, w, h);
-  if (hit)
-    for (int r = y0; r < y1; r++)
-      memcpy(px + (size_t)(r - y) * w + (x0 - x), under[r - y0], (x1 - x0) * 2);
+  if (!want) return;
+  curAt = at;
+  curGrab(curPatch, shadow, SCR_W, at);
+  if (!same) curPaint();             // the parts this push did not cover
 }
 
 static void screenFill(uint16_t color) {
   gfx->fillScreen(color);
-  if (!shadow || !ps2mAlive()) return;
+  curOn = false;
+  if (PS2_MOUSE_PORT < 0 || !shadow) return;
   std::fill_n(shadow, (size_t)SCR_W * SCR_H, color);
   shadowOk = true;
 }
@@ -660,17 +682,15 @@ static void screenFill(uint16_t color) {
 // Moves or removes the arrow over an unchanged screen. Only while the display
 // task is idle: both use the panel.
 static void curRefresh() {
-  if (!curStale || !shadow || !shadowOk || shotsDone != shotsSent) return;
-  curStale = false;
-  if (curShown) curCover(mouseX(), mouseY(), min(SCR_W, mouseX() + CUR_W), min(SCR_H, mouseY() + CUR_H));
-  uint16_t line[SCR_W];
-  for (int y = curT; y < curB && curR > curL; y++) {
-    memcpy(line, shadow + (size_t)y * SCR_W + curL, (curR - curL) * 2);
-    if (curShown) curRow(line, curL, y, curR - curL);
-    gfx->draw16bitRGBBitmap(curL, y, line, curR - curL, 1);
-  }
-  curL = curR = curT = curB = 0;
-  if (curShown) curCover(mouseX(), mouseY(), min(SCR_W, mouseX() + CUR_W), min(SCR_H, mouseY() + CUR_H));
+  if (!shadow || shotsDone != shotsSent) return;
+  const CurRect at = curRectAt(mouseX(), mouseY(), SCR_W, SCR_H);
+  const bool want = curShown && shadowOk;
+  if (curOn && want && at.x == curAt.x && at.y == curAt.y) return;
+  curErase();
+  if (!want) return;
+  curAt = at;
+  curGrab(curPatch, shadow, SCR_W, at);
+  curPaint();
 }
 
 static void mouseUpdate() {
@@ -688,9 +708,11 @@ static void mouseUpdate() {
     if (pressed & 1) mLeft = true;
     if (pressed & 2) mRight = true;
     if (pressed & 4) mMiddle = true;
-    mWheel += e.wheel;
+    mWheel = constrain(mWheel + e.wheel, -4, 4);      // no leaps after a stall
+    if (mouseY() >= OV_TOP) curTopRun = 0;
+    else if ((e.dx || e.dy) && curTopRun < 3) curTopRun++;
     if (e.dx || e.dy || e.wheel || pressed) {
-      curShown = curStale = true;
+      curShown = true;
       curMovedAt = millis();
     }
     buttons = e.buttons;
@@ -703,8 +725,8 @@ static void mouseUpdate() {
   if (!ps2mAlive()) { curShown = false; mHeld = false; buttons = 0; }
   if (curShown && !mHeld && millis() - curMovedAt > CUR_HIDE_MS) {
     curShown = false;
-    curStale = true;
   }
+  if (!curShown) curTopRun = 0;
   curRefresh();
 }
 
@@ -718,11 +740,37 @@ static bool mouseDrag(int &dx, int &dy) {
   return dx || dy;
 }
 static void mouseFlush() { mMoved = mLeft = false; mWheel = mDragX = mDragY = 0; }
-static void mouseHide() { if (curShown) { curShown = false; curStale = true; } }
+static void mouseHide() { curShown = false; }
 static void mouseKeep() {
   if (!ps2mAlive()) return;
-  if (!curShown) curShown = curStale = true;
+  curShown = true;
   curMovedAt = millis();
+}
+
+// Keeps the pointer alive while the loop task is stuck in one long storage call.
+// The caller must not draw or read the mouse until mousePumpStop() returns.
+static volatile bool pumpRun = false, pumpDone = true;
+static void mousePumpTask(void *) {
+  while (pumpRun) {
+    mouseUpdate();
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  pumpDone = true;
+  vTaskDelete(nullptr);
+}
+static void mousePumpStart() {
+  if (PS2_MOUSE_PORT < 0) return;
+  pumpRun = true;
+  pumpDone = false;                  // same core: the pin interrupt stays there
+  if (xTaskCreatePinnedToCore(mousePumpTask, "mpump", 4096, nullptr, 2, nullptr,
+                              xPortGetCoreID()) != pdPASS) {
+    pumpRun = false;
+    pumpDone = true;
+  }
+}
+static void mousePumpStop() {
+  pumpRun = false;
+  while (!pumpDone) delay(1);
 }
 
 // ----------------------------------------------------------------- hit tests
@@ -1052,13 +1100,17 @@ static void playerMouse(uint16_t &k, uint32_t durMs) {
   if (moved && !hudPersist) hudUntil = millis() + HUD_MS;
   if (scrubOn) {
     mouseKeep();
-    if (moved && durMs) scrubMs = barMs(mouseX(), durMs);
+    if (moved && durMs && onSeekBar(mouseX(), mouseY(), SCR_H)) scrubMs = barMs(mouseX(), durMs);
   }
   if (mouseClick()) {
     const int x = mouseX(), y = mouseY();
-    if (scrubOn) k |= PAD_CROSS;
-    else if (overlay && y < 15 && x >= HUD_BTN_X && x < HUD_BTN_X + HUD_BTN_W) menuAsked = true;
-    else if (overlay && y >= SCR_H - OV_BOT) scrubAsked = true;
+    const bool bar = onSeekBar(x, y, SCR_H);
+    if (scrubOn) {                   // on the bar: seek there; elsewhere: close it
+      if (bar && durMs) scrubMs = barMs(x, durMs);
+      k |= bar ? PAD_CROSS : PAD_CIRCLE;
+    }
+    else if (overlay && topArmed() && y < 15 && x >= HUD_BTN_X && x < HUD_BTN_X + HUD_BTN_W) menuAsked = true;
+    else if (overlay && bar) scrubAsked = true;
     else k |= PAD_CROSS;
   }
   const int wheel = mouseWheel();
@@ -1122,7 +1174,7 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
   }
   h.on = on;
   if (!on) return h;
-  h.btn = curShown;
+  h.btn = topArmed();
   static const char *const modes[] = {"ONCE", "REPEAT 1"};
   const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x"
                     : speedPct == 75 ? "0.75x" : speedPct == 50 ? "0.5x" : "1.0x";
@@ -5219,10 +5271,10 @@ static const uint16_t *thumbGet(TextDoc &d, int n) {
   if (keptKeys & (PAD_CIRCLE | PAD_SQUARE)) return nullptr;     // leaving
   gfx->setTextSize(1);
   gfx->setTextColor(C_WHITE);
+  curDirect();
   gfx->fillRect(0, SCR_H - 12, 110, 12, C_NAVY);
   gfx->setCursor(4, SCR_H - 10);
   gfx->print("Loading image...");
-  shadowOk = false;
   ByteSrc zip = {d.fd, nullptr, 0, d.bytes, 0};
   const char *err = "";
   if (!cbzLoad(zip, d.book->files[im.file], &err)) {
@@ -7111,6 +7163,7 @@ static void jobScreen(const char *title, bool bytes) {
   jobBytes = bytes;
   jobDrawn = 0;
   screenFill(C_BLACK);
+  curDirect();
   gfx->fillRect(0, 30, SCR_W, 34, 0xA000);
   gfx->setTextSize(2);
   gfx->setTextColor(C_WHITE);
@@ -7127,6 +7180,7 @@ static bool jobTick(FsJob &job) {
   if (!jobDrawn || millis() - jobDrawn > 250) {
     jobDrawn = millis() | 1;
     const unsigned pct = job.total ? (unsigned)(min(job.done, job.total) * 100 / job.total) : 0;
+    curDirect();
     gfx->fillRect(0, 108, SCR_W, 74, C_BLACK);
     cvFill(screenCv(), 0, 82, SCR_W, 24, C_BLACK);
     cvUtf8(screenCv(), 10, 85, fitText(job.name, 300, true, 8), C_WHITE, true);
@@ -7718,12 +7772,14 @@ static void findScan(const std::vector<std::string> &roots, int filter, const st
       if (!e) break;
       const char *n = e->d_name;
       if (n[0] == '.' || !strcasecmp(n, "System Volume Information")) continue;
+      const bool isDir = e->d_type == DT_DIR;
+      if (!isDir && !searchMatch(n, filter, needle, showAllFiles)) continue;
       const std::string path = at.first + "/" + n;
       if (path.size() > 500) continue;
-      if (e->d_type == DT_DIR) {
+      if (isDir) {
         if (at.second < FIND_DEPTH && todo.size() < 1024) todo.push_back({path, (uint8_t)(at.second + 1)});
         else cut = true;
-      } else if (searchMatch(n, filter, needle, showAllFiles)) {
+      } else {
         if (out.size() >= MAX_ENTRIES) { cut = stop = true; break; }
         out.push_back({path, E_FILE, 0, 0, false});
       }
@@ -7964,13 +8020,13 @@ static void selMoved(int old) {
   }
 }
 
-// Hover selects, left opens the selected item, wheel pages. true = used.
+// Hover selects, left opens the selected item, wheel moves 3. true = used.
 static bool browserMouse() {
   const bool moved = mouseMoved(), click = mouseClick();
   const int wheel = mouseWheel(), n = entries.size(), old = sel;
   if (!n || (!moved && !click && !wheel)) return false;
   if (wheel) {
-    sel = constrain(sel + wheel * (cwd.empty() ? 1 : perPage()), 0, n - 1);
+    sel = wheelStep(sel, wheel, cwd.empty() ? 1 : 3, n);
     selMoved(old);
     return true;
   }
@@ -7996,7 +8052,9 @@ static void autoSpace() {
     const char *keep = footNote;
     footNote = "Reading free space...";
     drawFooter();
+    mousePumpStart();
     spaceOf(d);
+    mousePumpStop();
     footNote = keep;
     if (cwd.empty()) { composeBrowser(); blit(0, SCR_H); }
     else drawFooter();
@@ -8052,8 +8110,13 @@ void setup() {
   xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(displayTask, "display", 8192, nullptr, 2, nullptr, 0);
 
-  message("Checking SD card", "and USB drive...");
+  // Drawn through fb[0], not gfx->, so that the arrow can show over it.
+  cvFill(screenCv(), 0, 0, SCR_W, SCR_H, T_BG);
+  cvGlyphs(screenCv(), 10, 100, "Checking SD card and USB drive...", T_TEXT);
+  blit(0, SCR_H);
+  mousePumpStart();
   storageBegin(3000);
+  mousePumpStop();
   ringLoad();
   loadPrefs();
   spaceLoad();
