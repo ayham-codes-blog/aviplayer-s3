@@ -54,6 +54,7 @@
 #include "Ps2Kbd.h"
 #include "Ps2Mouse.h"
 #include "WebpDec.h"              // VP8 / VP8L still pictures
+#include "Extras.h"               // theme, backup, subtitles, screen off
 #include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
 #include "AviMp3.h"               // MP3 audio inside .avi
 
@@ -187,6 +188,8 @@ struct Hud {
   bool scrub;                        // bottom strip is the seek bar
   uint16_t mark;                     // seek target, 0..312
   bool btn;                          // mouse around: show the Bookmarks button
+  bool bare;                         // only the subtitle is to be drawn
+  char sub[2][160];                  // subtitle lines (UTF-8)
 };
 struct Shot {
   int fb;                            // -1 = redraw the HUD text only
@@ -271,7 +274,7 @@ struct Pic { uint16_t *px; int w, h, fullW, fullH; };       // a decoded picture
 struct SpaceMem { uint64_t total, freeBytes; };     // ROOT bars, kept in NVS
 struct ImgView { float cx, cy; int zoom; };
 // A block of RGB565 pixels that sits at screen position (x, y).
-struct Canvas { uint16_t *px; int x, y, w, h; };
+struct Canvas { uint16_t *px; int x, y, w, h; bool raw; };   // raw: never re-themed
 struct Cell { uint16_t ch; bool ar; };               // one laid-out character
 struct JpegSrc { ByteSrc *src; size_t have, pos; uint32_t polled; bool cancel; };
 struct Entry { std::string name; uint8_t type; uint32_t mtime; uint32_t size; bool sized; uint8_t twin; };
@@ -585,6 +588,13 @@ static void saveLive() {
   ringPut(n);
 }
 
+// --------------------------------------------------------------- user settings
+static bool lightTheme = false;      // interface colours; pictures are untouched
+static bool showSizes = false;       // file size on every list row
+static uint8_t ptrSpeed = 2;         // 1..4 = 0.5x .. 2x
+static SleepGate screenGate;         // screen off
+static uint16_t themed(uint16_t c) { return lightTheme ? lightColor(c) : c; }
+
 // ------------------------------------------------------------ mouse, cursor
 // Source buffers are never written to. `shadow` mirrors the panel without the
 // arrow; the pixels under the arrow are copied from it into `curPatch`.
@@ -699,8 +709,9 @@ static void mouseUpdate() {
   MouseEvent e;
   for (int n = 0; n < 32 && ps2mPoll(e); n++) {
     const int x = mouseX(), y = mouseY();
-    ps2mMove(mouseHX, e.dx, SCR_W);
-    ps2mMove(mouseHY, e.dy, SCR_H);
+    static int remX = 0, remY = 0;
+    ps2mMove(mouseHX, pointerScale(e.dx, ptrSpeed, remX), SCR_W);
+    ps2mMove(mouseHY, pointerScale(e.dy, ptrSpeed, remY), SCR_H);
     const uint8_t pressed = e.buttons & ~buttons;
     if (mouseX() != x || mouseY() != y) {
       mMoved = true;
@@ -904,13 +915,24 @@ static void backToMenu() {
     esp_restart();                   // no drawing: display task may be busy
 }
 
+static void screenSleep() {
+  screenGate.sleep();
+  ledcWrite(TFT_BL, 0);              // playback carries on in the dark
+}
+
 // Newly pressed buttons. Also handles the boot-menu combo and the BOOT button
 // (short press = next file, hold 1.5 s = boot menu). Works everywhere:
 // browser, video, audio and image viewer all poll through here.
 static uint16_t pollInput() {
   static uint16_t prev = 0;
   static uint32_t lastRead = 0, downAt = 0;
+  static bool darkClick = false;
   mouseUpdate();
+  if (screenGate.off || screenGate.hold) {           // no screen may see the click
+    darkClick |= mLeft || mRight || mMiddle;
+    mouseFlush();
+    mRight = mMiddle = false;
+  }
   if (millis() - lastRead < 12) return 0;
   lastRead = millis();
 
@@ -932,8 +954,34 @@ static uint16_t pollInput() {
   if (raw == lastRaw || millis() - rawAt > 30) steady = raw;
   lastRaw = raw;
   rawAt = millis();
+  if (screenGate.off || screenGate.hold) {
+    bool key = false;
+    Ps2Event e;
+    while (ps2Next(e)) key |= !e.repeat;
+    key |= ps2ScreenAsked || ps2MenuAsked;
+    ps2ScreenAsked = ps2MenuAsked = false;
+    ps2SettingsAt = 0;
+    const bool boot = digitalRead(BTN_BOOT) == LOW;
+    const bool was = screenGate.off;
+    screenGate.filter(key || (steady & ~prev) || darkClick || boot,
+                      steady || ps2AnyHeld() || mHeld || boot);
+    if (was && !screenGate.off) ledcWrite(TFT_BL, backlight);
+    darkClick = false;
+    prev = steady;
+    padHeld = padDpad = 0;
+    padSX = padSY = 0;
+    downAt = 0;
+    startTapped = false;
+    kbKey = 0;
+    return 0;
+  }
   uint16_t kbHeld = 0, kbTap = 0;
   if (!typing) kbPoll(kbHeld, kbTap);
+  if (ps2ScreenAsked) {              // F9
+    ps2ScreenAsked = false;
+    screenSleep();
+    return 0;
+  }
   if (mRight) { mRight = false; tap |= PAD_CIRCLE; }   // right button = back / cancel
   if (mMiddle) { mMiddle = false; menuAsked = true; }
   if (!typing && kbKey == K2_CHAR && (ps2Held(0x14) || ps2Held(0x114)) &&
@@ -1011,7 +1059,7 @@ static int heldHorizontal(int dead) {
 static int repeatStep(Repeat &r, int dir, uint32_t first, uint32_t every) {
   // Not asked for a while means another screen had the input: a direction held
   // since then does not step at once.
-  const bool away = r.seen && millis() - r.seen > 600;
+  const bool away = r.seen && (int32_t)(millis() - r.seen) > 600;
   r.seen = millis() | 1;
   if (away && dir) {
     r.last = dir;
@@ -1157,8 +1205,8 @@ static void playerMouse(uint16_t &k, uint32_t durMs) {
 
 // ------------------------------------------------------------------ screen
 static void message(const char *a, const char *b = "") {
-  screenFill(T_BG);
-  gfx->setTextColor(T_TEXT);
+  screenFill(themed(T_BG));
+  gfx->setTextColor(themed(T_TEXT));
   gfx->setTextSize(2);
   gfx->setCursor(10, 90);  gfx->print(a);
   gfx->setCursor(10, 130); gfx->print(b);
@@ -1191,6 +1239,43 @@ static uint32_t pickOutRate(uint32_t r) {
 
 static std::string fitText(const std::string &s, int maxW, bool big, int tail);
 
+static int textW(const std::string &s, bool big);
+
+static std::vector<Cue> subCues;       // of the file now playing
+static int subShown = -1;              // cue laid out in subLine
+static char subLine[2][160];
+
+// Loads name.srt (video) or name.lrc (audio) from beside the file, if any.
+static void subLoad(const std::string &media, bool lrc) {
+  std::vector<Cue>().swap(subCues);
+  subShown = -1;
+  const std::string path = media.substr(0, media.rfind('.')) + (lrc ? ".lrc" : ".srt");
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return;
+  std::string text;
+  char buf[512];
+  ssize_t r;
+  while (text.size() < 192 * 1024 && (r = ::read(fd, buf, sizeof(buf))) > 0) text.append(buf, r);
+  ::close(fd);
+  subParse(text, lrc, subCues);
+}
+
+// A cue as at most two screen lines; a long single line is broken at a space.
+static void subLayout(const std::string &s) {
+  const size_t nl = s.find('\n');
+  std::string one = s.substr(0, nl), two = nl == std::string::npos ? "" : s.substr(nl + 1);
+  if (two.empty() && textW(one, false) > 312) {
+    size_t cut = 0;
+    for (size_t at = one.find(' '); at != std::string::npos; at = one.find(' ', at + 1)) {
+      if (textW(one.substr(0, at), false) > 312) break;
+      cut = at;
+    }
+    if (cut) { two = one.substr(cut + 1); one = one.substr(0, cut); }
+  }
+  snprintf(subLine[0], sizeof(subLine[0]), "%s", fitText(one, 312, false, 0).c_str());
+  snprintf(subLine[1], sizeof(subLine[1]), "%s", fitText(two, 312, false, 0).c_str());
+}
+
 static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
                    const char *src) {
   Hud h = {};
@@ -1206,8 +1291,17 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
     h.mark = (uint16_t)((uint64_t)scrubMs * 312 / durMs);
     return h;
   }
+  const int cue = subAt(subCues, posMs);
+  if (cue >= 0) {
+    if (cue != subShown) subLayout(subCues[cue].text);
+    subShown = cue;
+    memcpy(h.sub, subLine, sizeof(h.sub));
+  }
   h.on = on;
-  if (!on) return h;
+  if (!on) {
+    h.on = h.bare = cue >= 0;
+    return h;
+  }
   h.btn = topArmed();
   static const char *const modes[] = {"ONCE", "REPEAT 1"};
   const char *speed = speedPct == 150 ? "1.5x" : speedPct == 125 ? "1.25x"
@@ -1241,7 +1335,7 @@ static Hud makeHud(const char *name, uint32_t posMs, uint32_t durMs, bool on,
 }
 
 static bool sameHud(const Hud &a, const Hud &b) {
-  return a.on == b.on && a.btn == b.btn && a.scrub == b.scrub && a.mark == b.mark && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
+  return a.on == b.on && a.bare == b.bare && !memcmp(a.sub, b.sub, sizeof(a.sub)) && a.btn == b.btn && a.scrub == b.scrub && a.mark == b.mark && a.fill == b.fill && !strcmp(a.l1, b.l1) && !strcmp(a.src, b.src) &&
          !strcmp(a.l2, b.l2) && !strcmp(a.t1, b.t1);
 }
 
@@ -1249,6 +1343,7 @@ static bool sameHud(const Hud &a, const Hud &b) {
 // Everything is drawn into RAM first and reaches the panel in one transfer, so
 // there is never a moment with video but no text (that was the flicker).
 static void cvFill(const Canvas &c, int x, int y, int w, int h, uint16_t color) {
+  if (!c.raw) color = themed(color);
   const int x0 = max(x, c.x), x1 = min(x + w, c.x + c.w);
   const int y0 = max(y, c.y), y1 = min(y + h, c.y + c.h);
   for (int yy = y0; yy < y1; yy++) {
@@ -1268,6 +1363,7 @@ static void cvStipple(const Canvas &c, int y0, int y1) {
 
 static void cvGlyphs(const Canvas &c, int x, int y, const char *s, uint16_t color) {
   if (y >= c.y + c.h || y + FONT_H <= c.y) return;
+  if (!c.raw) color = themed(color);
   for (; *s && x < SCR_W; s++, x += FONT_W) {
     uint8_t ch = (uint8_t)*s;
     if (ch < 32 || ch > 126) ch = '?';
@@ -1284,7 +1380,9 @@ static void cvGlyphs(const Canvas &c, int x, int y, const char *s, uint16_t colo
   }
 }
 
-static void cvText(const Canvas &c, int x, int y, const char *s) {
+static void cvText(const Canvas &in, int x, int y, const char *s) {
+  Canvas c = in;                     // text laid over pictures keeps its colours
+  c.raw = true;
   cvGlyphs(c, x + 1, y + 1, s, C_BLACK);             // drop shadow
   cvGlyphs(c, x, y, s, C_WHITE);
 }
@@ -1392,6 +1490,7 @@ static int layoutText(const std::string &s, size_t cursor, std::vector<Cell> &ou
 static int cellW(const Cell &c, bool big) { return big ? 12 : c.ar ? AR_W : FONT_W; }
 
 static void cvCell(const Canvas &c, int x, int y, const Cell &t, uint16_t color, bool big) {
+  if (!c.raw) color = themed(color);
   const uint8_t *g = t.ar ? arGlyph(t.ch)
                           : FONT6X12[(t.ch >= 32 && t.ch <= 126 ? t.ch : '?') - 32];
   const int sw = t.ar ? AR_W : FONT_W, sh = t.ar ? AR_H : FONT_H;
@@ -1462,8 +1561,23 @@ static void blit(int y, int h) {
 static void cvUtf8(const Canvas &c, int x, int y, const std::string &s, uint16_t color, bool big);
 
 // Draws whatever part of the playback overlay falls inside the canvas.
-static void hudCompose(const Canvas &c, const Hud &h) {
+static void subText(const Canvas &c, int y, const char *s) {
+  const int x = (SCR_W - textW(s, false)) / 2;
+  cvUtf8(c, x + 1, y + 1, s, C_BLACK, false);
+  cvUtf8(c, x, y, s, C_WHITE, false);
+}
+
+static void hudCompose(const Canvas &in, const Hud &h) {
+  Canvas c = in;                     // it lies over video: never re-themed
+  c.raw = true;
   const int by = SCR_H - OV_BOT;
+  if (h.bare) {                      // only a subtitle, no overlay
+    const bool two = h.sub[1][0];
+    cvStipple(c, two ? SCR_H - OV_H : by, SCR_H);
+    subText(c, two ? SCR_H - OV_H : by + 4, h.sub[0]);
+    if (two) subText(c, SCR_H - 16, h.sub[1]);
+    return;
+  }
   if (h.scrub) {
     cvStipple(c, by, SCR_H);
     cvText(c, 4, by + 2, h.t1);
@@ -1489,7 +1603,13 @@ static void hudCompose(const Canvas &c, const Hud &h) {
     cvGlyphs(c, HUD_BTN_X + 2, 2, "Bookmarks", T_TEXT);
   }
   cvText(c, 4, 17, h.l2);
-  cvText(c, 4, by + 2, h.t1);
+  if (h.sub[0][0]) {                 // the subtitle takes the time's row
+    std::string s = h.sub[0];
+    if (h.sub[1][0]) s = s + " " + h.sub[1];
+    subText(c, by, fitText(s, 312, false, 0).c_str());
+  } else {
+    cvText(c, 4, by + 2, h.t1);
+  }
   cvFill(c, 4, by + 18, h.fill, 3, T_ACC);           // thin 3 px progress bar
   cvFill(c, 4 + h.fill, by + 18, 312 - h.fill, 3, T_LINE);
 }
@@ -2201,6 +2321,7 @@ static PlayResult playAvi(const std::string &path, const char *name) {
   const uint32_t durMs = (uint32_t)((uint64_t)avi.totalFrames * avi.usPerFrame / 1000);
   const char *src = sourceOf(path);
   startRequests();
+  subLoad(path, false);
   videoActive = true;
   screenFill(C_BLACK);
 
@@ -2404,6 +2525,7 @@ static PlayResult playWav(const std::string &path, const char *name) {
   const uint32_t durMs = (uint32_t)((uint64_t)info.dataBytes * 1000 / bytesPerSec);
   const char *src = sourceOf(path);
   startRequests();
+  subLoad(path, true);
 
   nowPlaying(name, "");
 
@@ -2715,6 +2837,7 @@ static PlayResult playMp3(const std::string &path, const char *name) {
                             : artist.empty() ? title : artist + " - " + title;
   const char *src = sourceOf(path);
   startRequests();
+  subLoad(path, true);
   const std::string heading = title.empty() ? std::string(name) : title;
   nowPlaying(heading, artist);
 
@@ -4203,7 +4326,7 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
       snprintf(line, sizeof(line), "page %d / %d  %s  %dx  %s", page + 1, pages, size, v.zoom, src);
     else
       snprintf(line, sizeof(line), "%s %dx %s", size, v.zoom, src);
-    const Canvas c = {o, 0, 0, SCR_W, SCR_H};
+    const Canvas c = {o, 0, 0, SCR_W, SCR_H, true};     // strip over the picture
     cvStipple(c, SCR_H - INFO_H, SCR_H);
     if (!pages) {
       const std::string title = fitText(name, 310 - (int)strlen(line) * FONT_W, false, 6);
@@ -4219,7 +4342,7 @@ static void imgRender(const ImgView &v, bool info, const char *name, const char 
 // the cause is the panel or wiring, not a photo or a decoder.
 static void testCard() {
   uint16_t *o = fb[0];
-  const Canvas c = {o, 0, 0, SCR_W, SCR_H};
+  const Canvas c = {o, 0, 0, SCR_W, SCR_H, true};
   cvFill(c, 0, 0, SCR_W, SCR_H, C_BLACK);
   cvFill(c, 0, 0, 160, 60, C_WHITE);
   cvFill(c, 160, 0, 160, 60, C_YELLOW);
@@ -5668,7 +5791,7 @@ static int txtRender(TextDoc &d, const TextPos &top, int hcol, const char *name)
   static const uint16_t errs[]  = {0xFA8A,  0xFA8A,  0xA000};
   static const uint16_t warns[] = {C_YELLOW, C_YELLOW, 0x8A00};
   static const uint16_t rules[] = {0x31A6,  0x1A43,  0xC618};     // subtle dividers
-  const Canvas c = {fb[0], 0, 0, SCR_W, SCR_H};
+  const Canvas c = {fb[0], 0, 0, SCR_W, SCR_H, true};   // the reader has its own themes
   const uint16_t bg = bgs[txtTheme], rule = rules[txtTheme];
   cvFill(c, 0, 0, SCR_W, SCR_H, bg);
 
@@ -6216,7 +6339,8 @@ static int dragAnchor = 0, dragLast = 0;
 static uint32_t prefsPack() {
   return (uint32_t)volumePct | ((uint32_t)backlight << 8) | ((uint32_t)sortKey << 16) |
          ((uint32_t)sortDesc << 18) | ((uint32_t)picMode << 19) | ((uint32_t)txtSize << 21) |
-         ((uint32_t)gridView << 23) | ((uint32_t)!vizOn << 24);
+         ((uint32_t)gridView << 23) | ((uint32_t)!vizOn << 24) | ((uint32_t)lightTheme << 25) |
+         ((uint32_t)showSizes << 26) | ((uint32_t)((ptrSpeed + 2) & 3) << 27);   // 0 = 1x
 }
 
 static void savePrefs() {
@@ -6226,11 +6350,10 @@ static void savePrefs() {
   if (nvs_set_u32(ringNvs, "prefs", p) == ESP_OK) nvs_commit(ringNvs);
 }
 
-static void loadPrefs() {
-  uint32_t p = 0;
-  if (ringStored && nvs_get_u32(ringNvs, "prefs", &p) == ESP_OK) {
+// false: not a settings word, nothing changed.
+static bool prefsApply(uint32_t p) {
     const int vol = p & 255, light = (p >> 8) & 255, key = (p >> 16) & 3;
-    if (vol <= VOL_MAX && light >= 16 && key <= S_TYPE) {
+    if (vol > VOL_MAX || light < 16 || key > S_TYPE) return false;
       volumePct = (vol + VOL_STEP / 2) / VOL_STEP * VOL_STEP;   // old values: nearest step
       backlight = light;
       sortKey = (SortKey)key;
@@ -6239,9 +6362,16 @@ static void loadPrefs() {
       txtSize = ((p >> 21) & 3) % 3;
       gridView = (p >> 23) & 1;
       vizOn = !((p >> 24) & 1);
+      lightTheme = (p >> 25) & 1;
+      showSizes = (p >> 26) & 1;
+      ptrSpeed = (((p >> 27) & 3) + 1) % 4 + 1;
       ledcWrite(TFT_BL, backlight);
-    }
-  }
+      return true;
+}
+
+static void loadPrefs() {
+  uint32_t p = 0;
+  if (ringStored && nvs_get_u32(ringNvs, "prefs", &p) == ESP_OK) prefsApply(p);
   buildPicLut();
   prefsSaved = prefsPack();
 }
@@ -6728,7 +6858,7 @@ static bool composeRow(int i) {
   std::string label = leafName(e);
   if (e.type == E_DIR) label += "/";
   // From the resume ring: time left, book line or comic page.
-  char badge[14] = "";
+  char badge[32] = "";
   const FileKind kind = e.type == E_FILE ? kindOf(e.name.c_str()) : K_NONE;
   if (ring.count && (kind == K_AV || kind == K_TXT || kind == K_CBZ)) {
     const std::string path = pathOf(e);
@@ -6748,6 +6878,16 @@ static bool composeRow(int i) {
     }
   }
   if (!badge[0] && e.twin) snprintf(badge, sizeof(badge), "#%u", e.twin + 1u);
+  if (showSizes && e.type == E_FILE) {
+    if (!e.sized) {                  // one stat per row, then cached
+      e.size = fileSizeOf(pathOf(e));
+      e.sized = true;
+    }
+    char sz[12];
+    sizeText(sz, sizeof(sz), e.size);
+    const size_t at = strlen(badge);
+    snprintf(badge + at, sizeof(badge) - at, "%s%s", at ? " " : "", sz);
+  }
   const int badgeW = strlen(badge) * 6;
   const int edge = (int)entries.size() > ROWS ? 316 : 320;     // scroll bar
   // the end is kept, so episode numbers and extensions stay readable
@@ -8198,9 +8338,195 @@ static void playlistScreen() {
   }
 }
 
+// ------------------------------------------------------------------ settings
+static std::string backupPath(Drive d, int n) {
+  std::string p = d == DRIVE_USB ? "/usb/avibackup" : "/sd/avibackup";
+  if (n > 1) p += "-" + std::to_string(n);
+  return p + ".txt";
+}
+
+// The drive for a backup; -1 = none or cancelled.
+static int backupDrive() {
+  const bool sd = storageMounted(DRIVE_SD), usb = storageMounted(DRIVE_USB);
+  if (sd && usb) {
+    static const char *const names[] = {"SD card", "USB drive"};
+    popupPlain = true;
+    const int c = popup("Backup drive", "avibackup.txt", names, 2, nullptr);
+    popupPlain = false;
+    return c < 0 ? -1 : c == 0 ? DRIVE_SD : DRIVE_USB;
+  }
+  return sd ? DRIVE_SD : usb ? DRIVE_USB : -1;
+}
+
+// Settings, bookmarks and the playlist queue. Never replaces an older backup.
+static void backupExport() {
+  const int d = backupDrive();
+  if (d < 0) return;
+  std::string out = BACKUP_HEAD;
+  char line[24];
+  snprintf(line, sizeof(line), "prefs %08lx\n", (unsigned long)prefsPack());
+  out += line;
+  nvs_iterator_t it = nullptr;
+  esp_err_t more = ringStored ? nvs_entry_find(RESUME_PART, RESUME_NS, NVS_TYPE_BLOB, &it) : ESP_FAIL;
+  while (more == ESP_OK) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    MarkSet s;
+    size_t len = sizeof(s);
+    if (backupMarkName(info.key) && nvs_get_blob(ringNvs, info.key, &s, &len) == ESP_OK)
+      backupMark(out, info.key, &s, len);
+    more = nvs_entry_next(&it);
+  }
+  nvs_release_iterator(it);
+  for (const std::string &p : plist) out += "list " + p + "\n";
+  backupClose(out);
+  std::string path;
+  struct stat st;
+  for (int n = 1; n <= 99 && path.empty(); n++)
+    if (stat(backupPath((Drive)d, n).c_str(), &st)) path = backupPath((Drive)d, n);
+  beginWrite();
+  const FsResult r = path.empty() ? FS_LIMIT : fsWriteText(path, out);
+  writing = false;
+  if (r != FS_OK) banner(0xA000, "Export failed", fsText(r));
+  else banner(0x0320, "Backup written", path.c_str());
+  endWrite();
+}
+
+// Takes the newest backup. Bookmarks are merged, settings and queue replaced.
+static void backupImport() {
+  const int d = backupDrive();
+  if (d < 0) return;
+  std::string path;
+  struct stat st;
+  for (int n = 1; n <= 99 && !stat(backupPath((Drive)d, n).c_str(), &st); n++) path = backupPath((Drive)d, n);
+  if (path.empty()) {
+    banner(0xA000, "No backup found", backupPath((Drive)d, 1).c_str());
+    return;
+  }
+  static const char *const yes[] = {"Cancel", "Import"};
+  popupPlain = true;
+  const int c = popup("Replace settings and queue?", path.c_str(), yes, 2, nullptr);
+  popupPlain = false;
+  if (c != 1) return;
+  std::string text;
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd >= 0) {
+    char buf[512];
+    ssize_t r;
+    while (text.size() < 512 * 1024 && (r = ::read(fd, buf, sizeof(buf))) > 0) text.append(buf, r);
+    ::close(fd);
+  }
+  Backup b;
+  if (!backupParse(text, b) || !prefsApply(b.prefs)) {
+    banner(0xA000, "Backup damaged", "Nothing was changed");
+    return;
+  }
+  buildPicLut();
+  artClear();
+  if (!cwd.empty()) resort();        // the sort order may have changed
+  int skipped = 0;
+  for (const BackupMark &m : b.marks) {
+    const MarkSet *s = (const MarkSet *)m.blob.data();
+    MarkSet copy = {};
+    const bool sized = m.blob.size() >= 8 && m.blob.size() <= sizeof(copy);
+    if (sized) memcpy(&copy, s, m.blob.size());
+    nvs_stats_t room;                // the same floor as marksSave()
+    if (!ringStored || !sized || copy.magic != MARK_MAGIC || copy.n > MARK_MAX ||
+        m.blob.size() != 8 + copy.n * sizeof(Mark) ||
+        nvs_get_stats(RESUME_PART, &room) != ESP_OK || room.free_entries < 200 ||
+        nvs_set_blob(ringNvs, m.name.c_str(), &copy, m.blob.size()) != ESP_OK)
+      skipped++;
+  }
+  if (ringStored) nvs_commit(ringNvs);
+  plist.clear();
+  for (const std::string &p : b.list)
+    if (kindOf(p.c_str()) == K_AV && plist.size() < LIST_MAX) plist.push_back(p);
+  savePrefs();
+  char note[48];
+  snprintf(note, sizeof(note), "%u bookmarked files, %d skipped", (unsigned)b.marks.size(), skipped);
+  banner(0x0320, "Backup imported", note);
+}
+
+static void settingsDialog() {
+  enum { R_SIZES, R_POINTER, R_BRIGHT, R_VOLUME, R_THEME, R_EXPORT, R_IMPORT, R_DARK, R_CLOSE, R_COUNT };
+  static const char *const names[R_COUNT] = {"File sizes in list", "Pointer speed", "Brightness", "Volume",
+      "Theme", "Export backup...", "Import backup...", "Screen off (F9)", "Close"};
+  int at = 0;
+  bool dirty = true;
+  mouseFlush();
+  Repeat rv = {heldVertical(64), millis() + REPEAT_FIRST}, rh = {heldHorizontal(64), millis() + REPEAT_FIRST};
+  for (;;) {
+    if (dirty) {
+      const Canvas c = screenCv();
+      cvFill(c, 0, 0, SCR_W, SCR_H, T_BG);
+      cvFill(c, 0, 0, SCR_W, 23, T_BAR);
+      cvUtf8(c, 6, 3, "Settings", T_ACC, true);
+      for (int i = 0; i < R_COUNT; i++) {
+        const int y = 28 + i * 21;
+        if (i == at) {
+          cvFill(c, 2, y, 316, 20, T_SEL);
+          cvFill(c, 2, y + 2, 3, 16, T_ACC);
+        }
+        cvUtf8(c, 10, y + 1, names[i], T_TEXT, true);
+        char v[16] = "";
+        if (i == R_SIZES) snprintf(v, sizeof(v), "%s", showSizes ? "On" : "Off");
+        if (i == R_POINTER) snprintf(v, sizeof(v), "%d.%dx", ptrSpeed / 2, ptrSpeed % 2 * 5);
+        if (i == R_BRIGHT) snprintf(v, sizeof(v), "%d%%", brightShown());
+        if (i == R_VOLUME) snprintf(v, sizeof(v), "%d%%", volumePct);
+        if (i == R_THEME) snprintf(v, sizeof(v), "%s", lightTheme ? "Light" : "Dark");
+        if (v[0]) {
+          cvGlyphs(c, 226, y + 4, "<", T_MUTED);
+          cvGlyphs(c, 268 - (int)strlen(v) * 3, y + 4, v, T_ACC);
+          cvGlyphs(c, 304, y + 4, ">", T_MUTED);
+        }
+      }
+      cvGlyphs(c, 6, 224, "Left/Right: change   Cross: select   O: close", T_MUTED);
+      blit(0, SCR_H);
+      dirty = false;
+    }
+    uint16_t k = pollInput();
+    const bool moved = mouseMoved(), click = mouseClick();
+    const int wheel = mouseWheel(), hit = (mouseY() - 28) / 21;
+    int change = repeatStep(rh, heldHorizontal(64), REPEAT_FIRST, REPEAT_EVERY);
+    const int v = repeatStep(rv, heldVertical(64), REPEAT_FIRST, REPEAT_EVERY);
+    if (v) { at = (at + v + R_COUNT) % R_COUNT; dirty = true; }
+    if ((moved || click) && mouseY() >= 28 && hit < R_COUNT && hit != at) { at = hit; dirty = true; }
+    const bool value = at <= R_THEME;
+    if (click && mouseY() >= 28 && hit < R_COUNT) {
+      if (!value) k |= PAD_CROSS;
+      else change = mouseX() >= 214 && mouseX() < 248 ? -1 : 1;
+    }
+    if (wheel && value) change = -wheel;
+    if (k & (PAD_CIRCLE | PAD_SQUARE | PAD_START)) break;
+    if ((k & PAD_CROSS) && value) change = 1;
+    if (change && value) {
+      const int step = change > 0 ? 1 : -1;
+      if (at == R_SIZES) showSizes = !showSizes;
+      if (at == R_POINTER) ptrSpeed = constrain(ptrSpeed + step, 1, 4);
+      if (at == R_BRIGHT) adjustBrightness(step > 0 ? PAD_R2 : PAD_L2);
+      if (at == R_VOLUME) {
+        muted = false;
+        volumePct = constrain(volumePct + step * VOL_STEP, 0, VOL_MAX);
+      }
+      if (at == R_THEME) lightTheme = !lightTheme;
+      dirty = true;
+    } else if (k & PAD_CROSS) {
+      if (at == R_CLOSE) break;
+      if (at == R_DARK) screenSleep();
+      if (at == R_EXPORT) backupExport();
+      if (at == R_IMPORT) backupImport();
+      mouseFlush();
+      dirty = true;
+    }
+    delay(5);
+  }
+  savePrefs();
+}
+
 static void actionMenu() {
   enum Act { A_COPY, A_MOVE, A_RENAME, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL,
-             A_VIEW, A_ADD, A_LOAD, A_LIST, A_FIND };
+             A_VIEW, A_ADD, A_LOAD, A_LIST, A_FIND,
+             A_SETTINGS, A_DARK };
   const char *items[20];
   Act acts[20];
   char queue[40];
@@ -8233,6 +8559,8 @@ static void actionMenu() {
   }
   add("Properties / Info", A_INFO);
   if (!t.empty()) add("Delete", A_DEL);
+  add("Settings (F8)", A_SETTINGS);
+  add("Screen off (F9)", A_DARK);
   add("Cancel", A_CANCEL);
 
   char note[64] = "";
@@ -8276,6 +8604,8 @@ static void actionMenu() {
       break;
     case A_LIST: playlistScreen(); break;
     case A_FIND: searchStart(); break;
+    case A_SETTINGS: settingsDialog(); break;
+    case A_DARK: screenSleep(); break;
     default: break;
   }
   drawBrowser();
@@ -8433,6 +8763,16 @@ void loop() {
   if (searchAsked) {                 // Ctrl+F
     searchAsked = false;
     if (!dragging) { searchStart(); lastKey = millis(); return; }
+  }
+  if (ps2SettingsAt) {               // F8; a press made during playback is stale
+    const bool fresh = millis() - ps2SettingsAt < 400;
+    ps2SettingsAt = 0;
+    if (fresh && !dragging) {
+      settingsDialog();
+      drawBrowser();
+      lastKey = millis();
+      return;
+    }
   }
   if (!dragging && browserMouse()) {
     lastKey = millis();
