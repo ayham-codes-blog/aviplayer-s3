@@ -172,13 +172,17 @@ static bool ps2Next(Ps2Event &e) {
     const bool shift = ps2Held(0x12) || ps2Held(0x59);
     const bool alt = ps2Held(0x11) || ps2Held(0x111);
     const bool ctrl = ps2Held(0x14) || ps2Held(0x114);
-    if (!ext && (b == 0x09 || (b == 0x76 && ctrl && alt))) {   // F10, Ctrl+Alt+Esc
+        if (!ext && (b == 0x09 || (b == 0x76 && ctrl && alt))) {   // F10, Ctrl+Alt+Esc
       if (!e.repeat) ps2MenuAsked = true;          // handled by the sketch
-          if (!ext && (b == 0x01 || b == 0x0A)) {          // F9, F8
+      continue;
+    }
+    if (!ext && (b == 0x01 || b == 0x0A)) {          // F9, F8
       if (!e.repeat) {
         if (b == 0x01) ps2ScreenAsked = true;
         else ps2SettingsAt = millis() | 1;
       }
+      continue;
+    }
       continue;
           }
     const bool isShift = !ext && (b == 0x12 || b == 0x59), isAlt = b == 0x11;
