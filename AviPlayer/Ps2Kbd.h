@@ -183,8 +183,6 @@ static bool ps2Next(Ps2Event &e) {
       }
       continue;
     }
-      continue;
-          }
     const bool isShift = !ext && (b == 0x12 || b == 0x59), isAlt = b == 0x11;
     if (isShift || isAlt) {                          // Alt+Shift switches language
       if (!e.repeat && ((isShift && alt) || (isAlt && shift))) {
