@@ -32,6 +32,8 @@ struct Ps2Event {
 
 static bool ps2Arabic = false;       // typing layout, shared with the on-screen keys
 static bool ps2MenuAsked = false;    // Ctrl+Alt+Esc or F10 was pressed
+static bool ps2ScreenAsked = false;  // F9: screen off
+static uint32_t ps2SettingsAt = 0;   // when F8 (settings) was last pressed, 0 = used
 
 struct Ps2Line {
   uint8_t clk, data, port;
@@ -116,6 +118,11 @@ static bool ps2Present() {
 }
 
 static bool ps2Pending() { return ps2Head != ps2Tail; }
+static bool ps2AnyHeld() {
+  for (uint8_t v : ps2Down)
+    if (v) return true;
+  return false;
+}
 
 static bool ps2Held(int code) { return ps2Down[code >> 3] & (1 << (code & 7)); }
 
@@ -167,8 +174,13 @@ static bool ps2Next(Ps2Event &e) {
     const bool ctrl = ps2Held(0x14) || ps2Held(0x114);
     if (!ext && (b == 0x09 || (b == 0x76 && ctrl && alt))) {   // F10, Ctrl+Alt+Esc
       if (!e.repeat) ps2MenuAsked = true;          // handled by the sketch
+          if (!ext && (b == 0x01 || b == 0x0A)) {          // F9, F8
+      if (!e.repeat) {
+        if (b == 0x01) ps2ScreenAsked = true;
+        else ps2SettingsAt = millis() | 1;
+      }
       continue;
-    }
+          }
     const bool isShift = !ext && (b == 0x12 || b == 0x59), isAlt = b == 0x11;
     if (isShift || isAlt) {                          // Alt+Shift switches language
       if (!e.repeat && ((isShift && alt) || (isAlt && shift))) {
