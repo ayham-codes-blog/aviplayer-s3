@@ -275,7 +275,10 @@ struct Canvas { uint16_t *px; int x, y, w, h; };
 struct Cell { uint16_t ch; bool ar; };               // one laid-out character
 struct JpegSrc { ByteSrc *src; size_t have, pos; uint32_t polled; bool cancel; };
 struct Entry { std::string name; uint8_t type; uint32_t mtime; uint32_t size; bool sized; uint8_t twin; };
-struct Repeat { int last; uint32_t next; };          // auto-repeat for held keys
+struct Repeat { int last; uint32_t next, seen; };    // auto-repeat for held keys
+struct Hold { int id; uint32_t next; };              // a button or key held down
+#define REPEAT_FIRST   380                     // ms before a held key repeats
+#define REPEAT_EVERY   75                      // ms between repeats
 struct TextDoc {
   int fd;
   uint32_t bytes;                    // real file size
@@ -800,14 +803,24 @@ static int popupHit(int x, int y, int top, int skip, int vis) {
   return x >= 18 && x < 302 && at >= 0 && at < vis * 18 ? skip + at / 18 : -1;
 }
 
-// On-screen keyboard with n character keys. col is 0..4 on the bottom row.
+// Bottom row of the on-screen keyboard: EN/AR Caps <- -> Bksp OK Cancel.
+#define OSK_FN 7
+static const int16_t OSK_FN_X[OSK_FN + 1] = {5, 55, 99, 137, 175, 221, 261, 317};
+static int oskFnW(int i) { return OSK_FN_X[i + 1] - OSK_FN_X[i] - 2; }
+static int oskFnAt(int x) {          // the key whose column holds x
+  int i = 0;
+  while (i < OSK_FN - 1 && x >= OSK_FN_X[i + 1]) i++;
+  return i;
+}
+
+// On-screen keyboard with n character keys. col is 0..6 on the bottom row.
 static bool oskHit(int x, int y, int n, int &row, int &col) {
   const int rows = (n + 9) / 10, fnY = 64 + rows * 24 + 2;
   if (x < 5) return false;
   if (y >= fnY && y < fnY + 22) {
-    col = (x - 5) / 62;
+    col = oskFnAt(x);
     row = rows;
-    return col < 5 && (x - 5) % 62 < 60;
+    return x < OSK_FN_X[col] + oskFnW(col);
   }
   if (y < 64 || (y - 64) / 24 >= rows || (y - 64) % 24 >= 22 || (x - 5) % 31 >= 29) return false;
   row = (y - 64) / 24;
@@ -996,6 +1009,15 @@ static int heldHorizontal(int dead) {
 
 // Returns dir when a step is due: at once, after `first` ms, then every `every`.
 static int repeatStep(Repeat &r, int dir, uint32_t first, uint32_t every) {
+  // Not asked for a while means another screen had the input: a direction held
+  // since then does not step at once.
+  const bool away = r.seen && millis() - r.seen > 600;
+  r.seen = millis() | 1;
+  if (away && dir) {
+    r.last = dir;
+    r.next = millis() + first;
+    return 0;
+  }
   if (dir != r.last) {
     r.last = dir;
     r.next = millis() + first;
@@ -1006,6 +1028,20 @@ static int repeatStep(Repeat &r, int dir, uint32_t first, uint32_t every) {
     return dir;
   }
   return 0;
+}
+
+// Hold-to-repeat for one button. Arm it on the press itself, so that a button
+// already down when a screen opens does nothing there.
+static void holdArm(Hold &h, int id) {
+  h.id = id;
+  h.next = millis() + REPEAT_FIRST;
+}
+// `down` is the armed id while that button is still held, else 0.
+static bool holdDue(Hold &h, int down) {
+  if (!h.id || down != h.id) { h.id = 0; return false; }
+  if ((int32_t)(millis() - h.next) < 0) return false;
+  h.next = millis() + REPEAT_EVERY;
+  return true;
 }
 
 static int brightShown() { return backlight * 100 / 255; }
@@ -1786,7 +1822,7 @@ static uint16_t listPick(const char *title, const std::vector<std::string> &rows
   const Canvas c = screenCv();
   const int n = rows.size();
   at = constrain(at, 0, max(0, n - 1));
-  Repeat r = {heldVertical(64), millis() + 350};
+  Repeat r = {heldVertical(64), millis() + REPEAT_FIRST};
   bool dirty = true;
   const int tagN = strlen(tags), tagX = 316 - 22 * tagN;
   mouseFlush();
@@ -1834,7 +1870,7 @@ static uint16_t listPick(const char *title, const std::vector<std::string> &rows
     }
     for (const uint16_t b : {PAD_CIRCLE, PAD_CROSS, PAD_SQUARE, PAD_TRIANGLE, PAD_L1, PAD_R1})
       if (k & b) return b;
-    const int step = repeatStep(r, heldVertical(64), 350, 100);
+    const int step = repeatStep(r, heldVertical(64), REPEAT_FIRST, REPEAT_EVERY);
     if (step && n) { at = (at + step + n) % n; dirty = true; }
     delay(5);
   }
@@ -4244,7 +4280,7 @@ static int pageAsk(int page, int n) {
   static const char *const names[] = {"-10", "-1", "+1", "+10", "OK", "Cancel"};
   static const int8_t steps[] = {-10, -1, 1, 10};
   int at = page, typed = 0, over = -1;
-  Repeat rv = {heldVertical(64), millis() + 350}, rh = {heldHorizontal(64), millis() + 350};
+  Repeat rv = {heldVertical(64), millis() + REPEAT_FIRST}, rh = {heldHorizontal(64), millis() + REPEAT_FIRST};
   mouseFlush();
   kbKey = 0;
   bool dirty = true;
@@ -4277,8 +4313,8 @@ static int pageAsk(int page, int n) {
     if (k & PAD_CROSS) return at;
     if (k & PAD_L1) step -= 10;
     if (k & PAD_R1) step += 10;
-    step += repeatStep(rh, heldHorizontal(64), 350, 100);
-    step -= 10 * repeatStep(rv, heldVertical(64), 350, 150);
+    step += repeatStep(rh, heldHorizontal(64), REPEAT_FIRST, REPEAT_EVERY);
+    step -= 10 * repeatStep(rv, heldVertical(64), REPEAT_FIRST, 150);
     step += mouseWheel();
     const bool moved = mouseMoved(), click = mouseClick();
     const int x = mouseX() - 10, y = mouseY();
@@ -7238,7 +7274,7 @@ static int popup(const char *title, const char *note, const char *const *items, 
   mouseFlush();
   Repeat r = {0, 0};
   r.last = heldVertical(64);         // a held direction does not move at once
-  r.next = millis() + 350;
+  r.next = millis() + REPEAT_FIRST;
   for (;;) {
     if (dirty) {
       skip = constrain(skip, max(0, at - vis + 1), at);  // hovering never scrolls
@@ -7270,7 +7306,7 @@ static int popup(const char *title, const char *note, const char *const *items, 
       if (all && mouseY() >= y + h - 13 && mouseY() < y + h) { *all = !*all; dirty = true; }
     }
     if (all && (k & PAD_TRIANGLE)) { *all = !*all; dirty = true; }
-    const int step = repeatStep(r, heldVertical(64), 350, 120);
+    const int step = repeatStep(r, heldVertical(64), REPEAT_FIRST, REPEAT_EVERY);
     if (step) { at = (at + step + n) % n; dirty = true; }
     delay(5);
   }
@@ -7646,11 +7682,11 @@ static CurRect oskKey(const Canvas &c, const std::vector<std::string> &keys, boo
     cvUtf8(c, kx + (29 - textW(label, true)) / 2, ky + 2, label, on ? C_BLACK : C_WHITE, true);
     return {kx, ky, 29, 22};
   }
-  static const char *const fn[] = {"EN/AR", "Caps", "Bksp", "OK", "Cancel"};
-  const int kx = 5 + col * 62, ky = 64 + rows * 24 + 2;
-  cvFill(c, kx, ky, 60, 22, on ? C_WHITE : col == 1 && caps ? C_DKGRN : T_SEL);
-  cvUtf8(c, kx + (60 - textW(fn[col], false)) / 2, ky + 3, fn[col], on ? C_BLACK : C_WHITE, false);
-  return {kx, ky, 60, 22};
+  static const char *const fn[OSK_FN] = {"EN/AR", "Caps", "<-", "->", "Bksp", "OK", "Cancel"};
+  const int kx = OSK_FN_X[col], ky = 64 + rows * 24 + 2, kw = oskFnW(col);
+  cvFill(c, kx, ky, kw, 22, on ? C_WHITE : col == 1 && caps ? C_DKGRN : T_SEL);
+  cvUtf8(c, kx + (kw - textW(fn[col], false)) / 2, ky + 3, fn[col], on ? C_BLACK : C_WHITE, false);
+  return {kx, ky, kw, 22};
 }
 
 // Moves the highlight: only the two keys involved are sent to the panel.
@@ -7701,11 +7737,33 @@ static void drawPrompt(const char *title, const std::string &text, size_t cur, b
     const int n = keys.size(), rows = (n + 9) / 10;
     for (int i = 0; i < n; i++)
       oskKey(c, keys, caps, i / 10, i % 10, row == i / 10 && col == i % 10);
-    for (int i = 0; i < 5; i++) oskKey(c, keys, caps, rows, i, row == rows && col == i);
+    for (int i = 0; i < OSK_FN; i++) oskKey(c, keys, caps, rows, i, row == rows && col == i);
     cvGlyphs(c, 4, 214, "Or just type on a PS/2 keyboard", C_GRAY);
     cvGlyphs(c, 2, 227, "[]:erase L1/R1:cursor TRI:EN/AR START:ok O:cancel", C_GRAY);
   }
   blit(0, SCR_H);
+}
+
+// The byte position one step to the left or right of `cur` as seen on screen,
+// also where Arabic and Latin are mixed.
+static size_t caretStep(const std::string &s, size_t cur, bool left) {
+  std::vector<Cell> cells;
+  const int at = layoutText(s, cur, cells);
+  size_t best = cur, bestFar = 0;
+  int bestAt = 0;
+  for (size_t p = 0;; p = utf8Next(s, p)) {
+    const int v = layoutText(s, p, cells);
+    if (left ? v < at : v > at) {
+      const size_t far = p > cur ? p - cur : cur - p;
+      if (best == cur || (left ? v > bestAt : v < bestAt) || (v == bestAt && far < bestFar)) {
+        best = p;
+        bestAt = v;
+        bestFar = far;
+      }
+    }
+    if (p >= s.size()) break;
+  }
+  return best;
 }
 
 // Edits `name` for an entry of `dir`. `original` is empty for a new folder.
@@ -7723,7 +7781,12 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
   bool osk = !ps2Present() || ps2mAlive(), caps = false, dirty = true, result = false;
   mouseFlush();
   int row = 0, col = 0;
-  Repeat rv = {heldVertical(64), millis() + 350}, rh = {heldHorizontal(64), millis() + 350};
+  Repeat rv = {heldVertical(64), millis() + REPEAT_FIRST}, rh = {heldHorizontal(64), millis() + REPEAT_FIRST};
+  // Only typing, erasing and caret keys repeat; OK, Cancel, EN/AR and Caps never.
+  // id: 0x100 + key held by the mouse, 0x200 + key held by Cross, 0x300.. pad.
+  Hold hold = {0, 0};
+  Act holdAct = NA_NONE;
+  std::string holdIns;
   Ps2Event e;
   while (ps2Next(e)) {}              // nothing typed earlier belongs here
   typing = true;
@@ -7741,6 +7804,7 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
     Act act = NA_NONE;
     std::string ins;
     uint16_t k = pollInput();
+    bool clicked = false;
     {                                                // hover highlights, click types
       const bool moved = mouseMoved(), click = mouseClick();
       mouseWheel();
@@ -7755,10 +7819,14 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
           row = r;
           col = c;
         }
-        if (click) k |= PAD_CROSS;
+        if (click) { k |= PAD_CROSS; clicked = true; }
       }
     }
-    if (ps2Present() && ps2Next(e)) {
+    bool typed = ps2Present() && ps2Next(e);
+    // A slow redraw must not leave queued repeats running on after the release.
+    while (typed && e.repeat && ps2Pending()) typed = ps2Next(e);
+    if (k || typed) hold.id = 0;
+    if (typed) {
       osk = false;
       dirty = true;
       switch (e.key) {
@@ -7774,14 +7842,16 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
         default: break;
       }
     }
-    const int v = repeatStep(rv, heldVertical(64), 350, 130);
-    const int h = repeatStep(rh, heldHorizontal(64), 350, 110);
-    const bool rtl = textRtl(text);                  // left on screen = forward
+    const int v = repeatStep(rv, heldVertical(64), REPEAT_FIRST, REPEAT_EVERY);
+    const int h = repeatStep(rh, heldHorizontal(64), REPEAT_FIRST, REPEAT_EVERY);
     if (startTapped) { startTapped = false; act = NA_OK; }
     else if (k & PAD_CIRCLE) act = NA_CANCEL;
-    else if (k & PAD_SQUARE) act = NA_ERASE;
-    else if (k & PAD_L1) act = NA_LEFT;
-    else if (k & PAD_R1) act = NA_RIGHT;
+    else if (k & (PAD_SQUARE | PAD_L1 | PAD_R1)) {
+      const int which = k & PAD_SQUARE ? 0 : k & PAD_L1 ? 1 : 2;
+      const uint16_t bit = which == 0 ? PAD_SQUARE : which == 1 ? PAD_L1 : PAD_R1;
+      act = which == 0 ? NA_ERASE : which == 1 ? NA_LEFT : NA_RIGHT;
+      if (padHeld & bit) { holdArm(hold, 0x300 + which); holdAct = act; holdIns.clear(); }
+    }
     else if (k & PAD_TRIANGLE) { ps2Arabic = !ps2Arabic; dirty = true; }
     else if (v || h || (k & PAD_CROSS)) {
       dirty = true;
@@ -7793,23 +7863,44 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
         if (v) {
           const bool fromFn = row == rows;
           row = (row + v + rows + 1) % (rows + 1);
-          if (row == rows && !fromFn) col /= 2;
-          else if (row != rows && fromFn) col *= 2;
+          if (row == rows && !fromFn) col = oskFnAt(5 + col * 31 + 14);      // stay underneath
+          else if (row != rows && fromFn) col = (OSK_FN_X[col] + oskFnW(col) / 2 - 5) / 31;
         }
-        const int len = row == rows ? 5 : min(10, n - row * 10);
+        const int len = row == rows ? OSK_FN : min(10, n - row * 10);
         col = h ? (min(col, len - 1) + h + len) % len : min(col, len - 1);
         if ((k & PAD_CROSS) && !v && !h) {
           if (row < rows) { act = NA_INSERT; ins = keys[row * 10 + col]; }
           else if (col == 0) ps2Arabic = !ps2Arabic;
           else if (col == 1) caps = !caps;
-          else act = col == 2 ? NA_ERASE : col == 3 ? NA_OK : NA_CANCEL;
+          else act = col == 2 ? NA_LEFT : col == 3 ? NA_RIGHT : col == 4 ? NA_ERASE
+                   : col == 5 ? NA_OK : NA_CANCEL;
+          if (act == NA_INSERT || act == NA_ERASE || act == NA_LEFT || act == NA_RIGHT) {
+            const int key = row * 16 + col;
+            if (clicked) holdArm(hold, 0x100 + key);
+            else if (padHeld & PAD_CROSS) holdArm(hold, 0x200 + key);
+            holdAct = act;
+            holdIns = ins;
+          }
         }
       }
     }
     // the key grids differ in size between languages
     const int count = keysNow().size(), rows = (count + 9) / 10;
     row = min(row, rows);
-    col = min(col, (row == rows ? 5 : min(10, count - row * 10)) - 1);
+    col = min(col, (row == rows ? OSK_FN : min(10, count - row * 10)) - 1);
+
+    if (act == NA_NONE && hold.id) {
+      const int key = hold.id & 255;
+      int down = 0, r = 0, c = 0;
+      if (hold.id < 0x200) {                          // only while still over that key
+        if (mHeld && oskHit(mouseX(), mouseY(), count, r, c) && r * 16 + c == key) down = hold.id;
+      } else if (hold.id < 0x300) {
+        if ((padHeld & PAD_CROSS) && row * 16 + col == key) down = hold.id;
+      } else if (padHeld & (key == 0 ? PAD_SQUARE : key == 1 ? PAD_L1 : PAD_R1)) {
+        down = hold.id;
+      }
+      if (holdDue(hold, down)) { act = holdAct; ins = holdIns; }
+    }
 
     if (act != NA_NONE) dirty = true;
     if (act == NA_CANCEL) break;
@@ -7823,9 +7914,8 @@ static bool namePrompt(const char *title, const std::string &dir, const std::str
     } else if (act == NA_DEL && cur < text.size()) {
       text.erase(cur, utf8Next(text, cur) - cur);
     } else if (act == NA_LEFT || act == NA_RIGHT) {
-      // keyboard and L1/R1 move the way the arrow points, also in Arabic
-      const bool back = (act == NA_LEFT) != rtl;
-      cur = back ? utf8Prev(text, cur) : utf8Next(text, cur);
+      // every arrow moves the way it points on screen, also in Arabic
+      cur = caretStep(text, cur, act == NA_LEFT);
     } else if (act == NA_HOME) {
       cur = 0;
     } else if (act == NA_END) {
@@ -8333,9 +8423,9 @@ void loop() {
   artKept = 0;
   if (startTapped) { startTapped = false; k |= PAD_START; }
   if (menuAsked) { menuAsked = false; k |= PAD_START; }   // middle click: Actions
-  const int step = repeatStep(scroll, heldVertical(64), 350, 80);   // hold to scroll
+  const int step = repeatStep(scroll, heldVertical(64), REPEAT_FIRST, REPEAT_EVERY);   // hold to scroll
   if (step) k = (k & ~(PAD_UP | PAD_DOWN)) | (step < 0 ? PAD_UP : PAD_DOWN);
-  const int across = repeatStep(side, gridOn() ? heldHorizontal(64) : 0, 350, 110);
+  const int across = repeatStep(side, gridOn() ? heldHorizontal(64) : 0, REPEAT_FIRST, REPEAT_EVERY);
   if (across) k |= across < 0 ? PAD_LEFT : PAD_RIGHT;
   if (dragging && !(padHeld & PAD_L3)) dragFinish();
   const uint8_t key = kbKey ? kbKey : artKey;

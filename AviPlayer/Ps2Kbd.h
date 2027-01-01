@@ -44,6 +44,7 @@ static Ps2Line ps2Line[4] = {
     {PS2_B_CLK, PS2_B_DATA, 1, 0, 0, 0}, {PS2_B_DATA, PS2_B_CLK, 1, 0, 0, 0}};
 static volatile uint8_t ps2Buf[64];
 static volatile uint8_t ps2Head = 0, ps2Tail = 0;
+static volatile bool ps2Lost = false;                // a byte found the queue full
 static volatile bool ps2Heard[2] = {false, false};   // a valid byte arrived on this port
 static uint32_t ps2LowSince[2] = {0, 0};
 static uint8_t ps2Down[64];                          // held keys; bit 8 = E0 prefix
@@ -71,10 +72,14 @@ static void IRAM_ATTR ps2Isr(void *arg) {
   p ^= p >> 2;
   p ^= p >> 1;
   const uint8_t next = (ps2Head + 1) & 63;
-  if (bit && (p & 1) && next != ps2Tail) {
-    ps2Buf[ps2Head] = l.shift & 0xFF;
-    ps2Head = next;
-    ps2Heard[l.port] = true;
+  if (bit && (p & 1)) {
+    if (next != ps2Tail) {
+      ps2Buf[ps2Head] = l.shift & 0xFF;
+      ps2Head = next;
+      ps2Heard[l.port] = true;
+    } else {
+      ps2Lost = true;
+    }
   }
   l.bits = 0;
 }
@@ -110,6 +115,8 @@ static bool ps2Present() {
   return any;
 }
 
+static bool ps2Pending() { return ps2Head != ps2Tail; }
+
 static bool ps2Held(int code) { return ps2Down[code >> 3] & (1 << (code & 7)); }
 
 struct Ps2Map { uint8_t code; char en, shifted; const char *ar, *arShifted; };
@@ -129,6 +136,7 @@ static const Ps2Map PS2_MAP[] = {
     {0x52, '\'', '"', "ط", "\""}, {0x1A, 'z', 'Z', "ئ", "~"},   {0x22, 'x', 'X', "ء", "ْ"},
     {0x21, 'c', 'C', "ؤ", "}"},   {0x2A, 'v', 'V', "ر", "{"},   {0x32, 'b', 'B', "لا", "لآ"},
     {0x31, 'n', 'N', "ى", "آ"},   {0x3A, 'm', 'M', "ة", "’"},   {0x41, ',', '<', "و", ","},
+    {0x61, '\\', '|', "\\", "|"},  // extra key left of Z on 102-key boards
     {0x49, '.', '>', "ز", "."},   {0x4A, '/', '?', "ظ", "؟"},   {0x29, ' ', ' ', " ", " "},
     // keypad
     {0x70, '0', '0', "0", "0"},   {0x69, '1', '1', "1", "1"},   {0x72, '2', '2', "2", "2"},
@@ -200,6 +208,12 @@ static bool ps2Next(Ps2Event &e) {
       }
     }
     if (e.key != K2_NONE) return true;
+  }
+  if (ps2Lost) {                     // the lost byte may have been a release:
+    ps2Lost = false;                 // forget held keys so none repeats for ever
+    memset(ps2Down, 0, sizeof(ps2Down));
+    ps2Break = ps2Ext = false;
+    ps2Skip = 0;
   }
   return false;
 }
