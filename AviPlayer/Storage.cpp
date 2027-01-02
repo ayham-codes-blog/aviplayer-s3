@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <vector>
 #include "esp_vfs_fat.h"
+#include "esp_rom_crc.h"
+#include "diskio_impl.h"
+#include "ff.h"
+#include "sd_diskio.h"
 #include "usb/usb_host.h"
 // Top-level header of the CI-built library: this is what lets arduino-cli
 // find it. It pulls in usb/msc_host.h and usb/msc_host_vfs.h.
@@ -26,6 +30,7 @@ static volatile bool usbGone = false;
 static msc_host_device_handle_t mscDev = nullptr;
 static msc_host_vfs_handle_t mscVfs = nullptr;
 static uint32_t generation[2] = {0, 0};
+static BYTE usbDrive = 0xFF;       // FatFs drive number of /usb
 
 static bool mountSD() {
   sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
@@ -84,6 +89,7 @@ static bool mountUsb(uint8_t addr) {
   cfg.format_if_mount_failed = false;   // never format the user's drive
   cfg.max_files = 4;
   cfg.allocation_unit_size = 16384;
+  if (ff_diskio_get_drive(&usbDrive) != ESP_OK) usbDrive = 0xFF;   // the one register takes
   if (msc_host_vfs_register(mscDev, "/usb", &cfg, &mscVfs) != ESP_OK) {
     mscVfs = nullptr;
     unmountUsb();
@@ -290,6 +296,25 @@ static FsResult takeName(const std::string &from, const std::string &to,
   return FS_OK;
 }
 
+// Reads the finished copy back from the drive and compares CRC-32.
+static FsResult checkCopy(const std::string &path, uint32_t size, uint32_t want, FsJob &job) {
+  const int in = ::open(path.c_str(), O_RDONLY);
+  if (in < 0) return failure(path);
+  FsResult r = FS_OK;
+  uint32_t crc = 0, seen = 0;
+  while (seen < size && r == FS_OK) {
+    const size_t n = size - seen < job.bufLen ? size - seen : job.bufLen;
+    errno = 0;
+    const ssize_t got = ::read(in, job.buf, n);
+    if (got <= 0) { r = failure(path); break; }
+    crc = esp_rom_crc32_le(crc, job.buf, got);
+    seen += got;
+    if (job.tick && !job.tick(job)) r = FS_CANCELLED;
+  }
+  ::close(in);
+  return r == FS_OK && crc != want ? FS_VERIFY : r;
+}
+
 static FsResult copyFile(const std::string &src, const std::string &dst,
                          const std::string &dir, const struct stat &st, FsJob &job) {
   const uint32_t size = (uint32_t)st.st_size;
@@ -303,12 +328,13 @@ static FsResult copyFile(const std::string &src, const std::string &dst,
     return r;
   }
   FsResult r = FS_OK;
-  uint32_t copied = 0;
+  uint32_t copied = 0, crc = 0;
   while (copied < size && r == FS_OK) {
     errno = 0;
     const size_t want = size - copied < job.bufLen ? size - copied : job.bufLen;
     const ssize_t got = ::read(in, job.buf, want);
     if (got <= 0) { r = failure(src); break; }
+    crc = esp_rom_crc32_le(crc, job.buf, got);
     for (ssize_t at = 0; at < got;) {
       errno = 0;
       const ssize_t put = ::write(out, job.buf + at, got - at);
@@ -329,6 +355,7 @@ static FsResult copyFile(const std::string &src, const std::string &dst,
   ::close(in);
   struct stat made;
   if (r == FS_OK && (stat(tmp.c_str(), &made) || (uint32_t)made.st_size != size)) r = FS_VERIFY;
+  if (r == FS_OK) r = checkCopy(tmp, size, crc, job);
   if (r == FS_OK) {
     struct utimbuf times = {st.st_mtime, st.st_mtime};
     utime(tmp.c_str(), &times);      // best effort: keeps "sort by date" useful
@@ -339,6 +366,10 @@ static FsResult copyFile(const std::string &src, const std::string &dst,
 }
 
 FsResult fsWriteText(const std::string &path, const std::string &data) {
+  return fsWriteData(path, data.data(), data.size());
+}
+
+FsResult fsWriteData(const std::string &path, const void *data, size_t size) {
   if (path.size() > FS_PATH_LEN) return FS_LIMIT;
   const std::string dir = path.substr(0, path.rfind('/'));
   const std::string tmp = spareName(dir, "copy");
@@ -346,9 +377,10 @@ FsResult fsWriteText(const std::string &path, const std::string &data) {
   const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
   if (out < 0) return failure(tmp);
   FsResult r = FS_OK;
-  for (size_t at = 0; at < data.size() && r == FS_OK;) {
+  for (size_t at = 0; at < size && r == FS_OK;) {
     errno = 0;
-    const ssize_t put = ::write(out, data.data() + at, data.size() - at);
+    const size_t n = size - at < 4096 ? size - at : 4096;
+    const ssize_t put = ::write(out, (const char *)data + at, n);
     if (put > 0) { at += put; continue; }
     if (!errno) errno = ENOSPC;
     r = failure(tmp);
@@ -508,4 +540,43 @@ FsResult fsRename(const std::string &path, const std::string &name, FsJob &job) 
   }
   reportMoved(path, to, job, 0);     // saved positions follow every file
   return FS_OK;
+}
+
+// ------------------------------------------------------------------- format
+// FAT32 with a partition table, on the SD card or the USB drive only; internal
+// flash is not reachable from here. No file may be open on the drive.
+static FsResult mkfs(uint8_t pdrv) {
+  const size_t len = 16384;
+  void *work = heap_caps_malloc(len, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!work) return FS_LIMIT;
+  const char drive[3] = {(char)('0' + pdrv), ':', 0};
+  const MKFS_PARM opt = {FM_FAT32, 0, 0, 0, 0};
+  const FRESULT r = f_mkfs(drive, &opt, work, len);
+  heap_caps_free(work);
+  return r == FR_OK ? FS_OK : r == FR_WRITE_PROTECTED ? FS_PROTECTED
+         : r == FR_MKFS_ABORTED ? FS_LIMIT : FS_IO;
+}
+
+FsResult fsFormat(Drive d) {
+  if (d == DRIVE_SD) {
+    if (sdMounted) SD.end();
+    sdMounted = false;
+    sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+    const uint8_t pdrv = sdcard_init(SD_CS, &sdSPI, SD_SPI_HZ);
+    FsResult r = FS_GONE;
+    if (pdrv != 0xFF) {
+      r = mkfs(pdrv);
+      sdcard_uninit(pdrv);
+    }
+    sdSPI.end();
+    if ((sdMounted = mountSD())) generation[DRIVE_SD]++;
+    return r == FS_OK && !sdMounted ? FS_IO : r;
+  }
+  if (d != DRIVE_USB) return FS_PROTECTED;
+  if (!mscVfs || usbGone || usbDrive == 0xFF) return FS_GONE;
+  const FsResult r = mkfs(usbDrive);
+  unmountUsb();
+  usbTried = false;                  // remount on the spot
+  storagePoll();
+  return r == FS_OK && !mscVfs ? FS_IO : r;
 }

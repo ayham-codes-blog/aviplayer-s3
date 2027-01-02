@@ -55,6 +55,7 @@
 #include "Ps2Mouse.h"
 #include "WebpDec.h"              // VP8 / VP8L still pictures
 #include "Extras.h"               // theme, backup, subtitles, screen off
+#include "Tools.h"                // tool and document logic (screens further down)
 #include "minimp3.h"              // Layer III decoder (own, not lieff/minimp3)
 #include "AviMp3.h"               // MP3 audio inside .avi
 
@@ -425,6 +426,7 @@ static FileKind kindOf(const char *n) {
       hasExt(n, ".gif") || hasExt(n, ".webp")) return K_IMG;
   if (hasExt(n, ".cbz")) return K_CBZ;
   if (hasExt(n, ".m3u") || hasExt(n, ".m3u8")) return K_PL;
+  if (isDocName(n)) return K_TXT;
   for (const char *e : {".txt", ".md", ".csv", ".ini", ".log", ".json", ".xml",
                         ".htm", ".html", ".xhtml", ".epub"})
     if (hasExt(n, e)) return K_TXT;
@@ -915,6 +917,8 @@ static void backToMenu() {
     esp_restart();                   // no drawing: display task may be busy
 }
 
+static bool rawButtons = false;      // a tool reads right / middle click itself
+
 static void screenSleep() {
   screenGate.sleep();
   ledcWrite(TFT_BL, 0);              // playback carries on in the dark
@@ -982,8 +986,8 @@ static uint16_t pollInput() {
     screenSleep();
     return 0;
   }
-  if (mRight) { mRight = false; tap |= PAD_CIRCLE; }   // right button = back / cancel
-  if (mMiddle) { mMiddle = false; menuAsked = true; }
+  if (mRight && !rawButtons) { mRight = false; tap |= PAD_CIRCLE; }   // right button = back / cancel
+  if (mMiddle && !rawButtons) { mMiddle = false; menuAsked = true; }
   if (!typing && kbKey == K2_CHAR && (ps2Held(0x14) || ps2Held(0x114)) &&
       (!strcmp(kbText, "f") || !strcmp(kbText, "F") || !strcmp(kbText, "ب")))
     searchAsked = true;
@@ -2025,12 +2029,14 @@ static int64_t markScreen(uint64_t key, uint32_t here, bool text, bool viz) {
     else clockText(t, sizeof(t), pos);
     return std::string(t);
   };
-  const int base = viz ? 2 : 1;
+  const bool video = !text && !viz;
+  const int base = viz || video ? 2 : 1;
   int at = 0;
   int64_t result = -1;
   for (;;) {
     std::vector<std::string> rows = {"+ Add bookmark: " + where(here)};
     if (viz) rows.push_back(vizOn ? "Spectrum: ON" : "Spectrum: OFF");
+    if (video) rows.push_back("Scene previews 3x3 (P)");
     for (uint32_t i = 0; i < s.n; i++) rows.push_back(where(s.m[i].pos) + "  " + s.m[i].note);
     const uint16_t k = listPick("Bookmarks", rows, at, "X:add/jump TRI:note []:delete O:close",
                                 "EX", base, base + s.n);
@@ -2055,6 +2061,11 @@ static int64_t markScreen(uint64_t key, uint32_t here, bool text, bool viz) {
     if (viz && at == 1) {
       if (k == PAD_CROSS) vizOn = !vizOn;
       continue;
+    }
+    if (video && at == 1) {
+      if (k != PAD_CROSS) continue;
+      result = -2;                   // the caller shows the grid
+      break;
     }
     const uint32_t i = at - base;
     if (i >= s.n) continue;
@@ -2292,6 +2303,8 @@ static void stopPipeline() {
   }
 }
 
+static int32_t sceneGrid(uint32_t posMs);   // Tools.h
+
 static PlayResult playAvi(const std::string &path, const char *name) {
   if (!avi.open(path.c_str(), ioBuf, IO_BUF_SZ) || !avi.isMjpeg ||
       avi.width > 320 || avi.height > 240) {
@@ -2355,10 +2368,20 @@ static PlayResult playAvi(const std::string &path, const char *name) {
     if (stopRequested || skipDelta) break;
 
     bool redraw = false;               // the menu painted over the video
-    if (menuAsked || markAsked) {
+    const bool askScene = kbKey == K2_CHAR &&
+        (!strcmp(kbText, "p") || !strcmp(kbText, "P") || !strcmp(kbText, "ح"));
+    if (menuAsked || markAsked || askScene) {
       audioPaused = true;
       displayWaitIdle();
-      const int64_t to = markScreen(key, posMs, false, false);
+      kbKey = 0;
+      int64_t to = askScene ? -2 : markScreen(key, posMs, false, false);
+      if (to == -2) {                  // reads the file: reader task out first
+        stopPipeline();
+        displayWaitIdle();
+        to = sceneGrid(posMs);
+        menuAsked = markAsked = scrubAsked = picAsked = false;
+        abKey = 0;
+      }
       audioPaused = paused;
       if (to >= 0) scrubTo = to;
       screenFill(C_BLACK);
@@ -6096,6 +6119,8 @@ static void readerAct(TextDoc &d, TextPos &pos, int act, uint64_t key, bool md) 
   keptKeys = 0;
 }
 
+static bool docLoad(TextDoc &d, const char *name, const char **err);   // Tools.h
+
 static void viewText(const std::string &path, const char *name) {
   message("Opening...");
   const bool html = hasExt(name, ".htm") || hasExt(name, ".html") || hasExt(name, ".xhtml");
@@ -6114,7 +6139,9 @@ static void viewText(const std::string &path, const char *name) {
     if (got >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
       err = "UTF-16 not supported";
     uint32_t unpacked = 0;
-    if (hasExt(name, ".epub")) {
+    if (isDocName(name)) {
+      docLoad(d, name, &err);        // fills d.mem, or says why not
+    } else if (hasExt(name, ".epub")) {
       d.book = new EpubBook;
       if (epubOpen(d.fd, sz, *d.book, unpacked, &err)) err = nullptr;
     }
@@ -6148,7 +6175,7 @@ static void viewText(const std::string &path, const char *name) {
     else d.done = true;
   }
 
-  txtWrap = hasExt(name, ".csv") ? false : txtWrapPref;    // tables: no wrap
+  txtWrap = hasExt(name, ".csv") || hasExt(name, ".xlsx") ? false : txtWrapPref;    // tables: no wrap
   const bool md = hasExt(name, ".md");
   int vis = txtArea();
   TextPos pos = {0, 0};
@@ -8523,10 +8550,13 @@ static void settingsDialog() {
   savePrefs();
 }
 
+#define TOOLS_UI
+#include "Tools.h"                // editor, calculator, Mines, format, documents
+
 static void actionMenu() {
   enum Act { A_COPY, A_MOVE, A_RENAME, A_PASTE, A_NEW, A_SHOW, A_ALL, A_CLEAR, A_INFO, A_DEL, A_CANCEL,
              A_VIEW, A_ADD, A_LOAD, A_LIST, A_FIND,
-             A_SETTINGS, A_DARK };
+             A_SETTINGS, A_DARK, A_TOOLS };
   const char *items[20];
   Act acts[20];
   char queue[40];
@@ -8559,6 +8589,7 @@ static void actionMenu() {
   }
   add("Properties / Info", A_INFO);
   if (!t.empty()) add("Delete", A_DEL);
+  add("Tools", A_TOOLS);
   add("Settings (F8)", A_SETTINGS);
   add("Screen off (F9)", A_DARK);
   add("Cancel", A_CANCEL);
@@ -8606,6 +8637,7 @@ static void actionMenu() {
     case A_FIND: searchStart(); break;
     case A_SETTINGS: settingsDialog(); break;
     case A_DARK: screenSleep(); break;
+    case A_TOOLS: toolsMenu(); break;
     default: break;
   }
   drawBrowser();

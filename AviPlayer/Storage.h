@@ -3,9 +3,9 @@
 #include <string>
 
 // SD at /sd and a USB flash drive at /usb, both mounted at the same time.
-// Nothing here ever formats a drive. Players and readers open files read-only;
-// the only code that writes is the fs*() file actions at the bottom, which run
-// when the user picks them from the browser menu.
+// Only fsFormat() formats a drive, never on its own. Players and readers open
+// files read-only; the only code that writes is the fs*() file actions at the
+// bottom, which run when the user picks them from a menu.
 enum Drive { DRIVE_SD = 0, DRIVE_USB = 1 };
 
 void storageBegin(uint32_t usbWaitMs);
@@ -48,5 +48,8 @@ FsResult fsDelete(const std::string &path, FsJob &job);
 FsResult fsRename(const std::string &path, const std::string &name, FsJob &job);
 // creates a text file through a temporary one, fsync and ~old, like a copy
 FsResult fsWriteText(const std::string &path, const std::string &data);
+FsResult fsWriteData(const std::string &path, const void *data, size_t size);
+// FAT32. Erases everything on the drive: confirm with the user first.
+FsResult fsFormat(Drive d);
 std::string fsNextFolderName(const std::string &dir);   // "Folder_NN" not in use
 FsResult fsNewFolder(const std::string &dir, const std::string &name);
